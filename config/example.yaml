@@ -1,0 +1,57 @@
+# spherex_lofar example configuration (all paths relative to cwd unless absolute)
+workdir: work
+
+# --- input catalogues -------------------------------------------------------
+# Model catalogue: ALL Legacy Surveys sources over the footprint (+ margin).
+# Neighbours must be modelled even if they are not targets (SPHEREx pixels ~6").
+model_catalog: ["data/ls_dr8/sweep-*.fits"]   # sweeps or brick tractor catalogues
+ls_release: dr8                                # dr8 | dr9 | dr10
+# Targets (e.g. LoTSS-DR2 optical IDs). Matched to the model catalogue by
+# (brickname, objid) if both columns exist, else by position.
+targets: data/lotss_optical_ids.fits
+target_id_columns: {brickname: brickname, objid: objid}   # optional
+target_ra_col: ra
+target_dec_col: dec
+target_match_radius_arcsec: 1.0
+
+# --- SPHEREx archive --------------------------------------------------------
+spherex_release: dr1          # namespace for the local cache
+spherex_collection: null      # run `sxforce collections` and set the DR1 collection name
+tap_url: https://irsa.ipac.caltech.edu/TAP
+min_version: "7.0"            # EPSF layout (see PSF tutorial); DR1/QR3 are >= 7
+index_chunk_nside: 32         # HEALPix chunk (~1.8 deg) for archive queries
+
+# --- fetching / cache -------------------------------------------------------
+fetch_backend: irsa_cutout    # irsa_cutout | full | s3 (s3 not implemented yet)
+full_download_fraction: 0.5   # fetch whole file if cutout box >= this fraction of image
+fetch_workers: 4
+fetch_pause_s: 0.2
+strip_epsf_from_cutouts: true # store ePSF table once per exposure (psf store)
+
+# --- tiling -----------------------------------------------------------------
+tile_nside: 256               # HEALPix nested; ~0.23 deg tiles
+margin_arcsec: 60
+
+# --- imaging ----------------------------------------------------------------
+subtract_zodi: true           # IMAGE retains zodiacal light; ZODI is the model (verify)
+ignore_flag_bits: []          # FLAGS bits NOT to mask (map from Explanatory Supplement)
+wavelength_source: zone       # zone (EPSF CWAVE) | wcs (WCS-WAVE)
+
+# --- PSF --------------------------------------------------------------------
+psf_mode: gaia_refined        # pipeline | gaia_refined
+gaia_source: archive          # archive (Gaia DR3 via TAP) | ls (stars already in the LS catalogue)
+gaia_gmag_range: [12.0, 17.5]
+gaia_isolation_arcsec: 30.0
+gaia_ruwe_max: 1.4
+psf_min_stars: 8
+
+# --- photometry (linear solver) ---------------------------------------------
+stamp_halfsize_pix: 7
+point_like_r_arcsec: 1.0      # LS sources with r_eff below this are treated as PSF
+nonneg: true
+fit_background: true          # constant background per exposure per tile
+prior_mode: ls_sed            # ls_sed | none
+prior_scale: 5.0              # sigma = max(scale*|mu|, floor)
+prior_floor_nsigma: 5.0       # floor = this * median per-pixel noise
+ls_shape_flip_sign: false     # TODO(validate) orientation convention vs LS cutouts
+workers: 4

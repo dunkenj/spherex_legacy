@@ -1,0 +1,69 @@
+"""Configuration (YAML -> dataclass)."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field, fields
+from pathlib import Path
+
+import yaml
+
+
+@dataclass
+class Config:
+    workdir: str = "work"
+    # catalogues
+    model_catalog: list[str] = field(default_factory=list)
+    ls_release: str = "dr8"
+    targets: str = ""
+    target_id_columns: dict = field(default_factory=dict)
+    target_ra_col: str = "ra"
+    target_dec_col: str = "dec"
+    target_match_radius_arcsec: float = 1.0
+    # archive
+    spherex_release: str = "dr1"
+    spherex_collection: str | None = None
+    tap_url: str = "https://irsa.ipac.caltech.edu/TAP"
+    min_version: str = "7.0"
+    index_chunk_nside: int = 32
+    # fetch / cache
+    fetch_backend: str = "irsa_cutout"
+    full_download_fraction: float = 0.5
+    fetch_workers: int = 4
+    fetch_pause_s: float = 0.2
+    strip_epsf_from_cutouts: bool = True
+    # tiling
+    tile_nside: int = 256
+    margin_arcsec: float = 60.0
+    # imaging
+    subtract_zodi: bool = True
+    ignore_flag_bits: list[int] = field(default_factory=list)
+    wavelength_source: str = "zone"
+    # PSF
+    psf_mode: str = "gaia_refined"
+    gaia_source: str = "archive"
+    gaia_gmag_range: list[float] = field(default_factory=lambda: [12.0, 17.5])
+    gaia_isolation_arcsec: float = 30.0
+    gaia_ruwe_max: float = 1.4
+    psf_min_stars: int = 8
+    # photometry
+    stamp_halfsize_pix: int = 7
+    point_like_r_arcsec: float = 1.0
+    nonneg: bool = True
+    fit_background: bool = True
+    prior_mode: str = "ls_sed"
+    prior_scale: float = 5.0
+    prior_floor_nsigma: float = 5.0
+    ls_shape_flip_sign: bool = False
+    workers: int = 4
+
+    @classmethod
+    def from_yaml(cls, path: str | Path) -> "Config":
+        raw = yaml.safe_load(Path(path).read_text()) or {}
+        known = {f.name for f in fields(cls)}
+        unknown = set(raw) - known
+        if unknown:
+            raise ValueError(f"Unknown config keys: {sorted(unknown)}")
+        return cls(**raw)
+
+    @property
+    def work(self) -> Path:
+        return Path(self.workdir)

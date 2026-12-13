@@ -1,0 +1,97 @@
+"""Glue test: synthetic cutout MEF + ePSF -> process_exposure -> measurements."""
+import numpy as np
+import pandas as pd
+from astropy.io import fits
+from astropy.wcs import WCS
+from astropy.wcs.utils import proj_plane_pixel_area
+
+from spherex_lofar.archive.cache import Cache
+from spherex_lofar.config import Config
+from spherex_lofar.footprint.tiling import TileGrid
+from spherex_lofar.models.render import render_template
+from spherex_lofar.pipeline import stages
+
+PIX = 6.15
+NPIX = 120
+
+
+def _wcs():
+    w = WCS(naxis=2)
+    w.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    w.wcs.crval = [150.0, 2.0]
+    w.wcs.crpix = [NPIX / 2 + 0.5, NPIX / 2 + 0.5]
+    w.wcs.cdelt = [-PIX / 3600, PIX / 3600]
+    return w
+
+
+def test_process_exposure_recovers_fluxes(tmp_path, gauss_psf):
+    psf, os_ = gauss_psf
+    rng = np.random.default_rng(3)
+    w = _wcs()
+    cd = w.pixel_scale_matrix * 3600
+    # sources: 3 targets, one close neighbour (non-target)
+    true = {"t1": (150.01, 2.01, 200.0), "t2": (149.99, 1.995, 100.0), "t3": (150.003, 1.985, 60.0),
+            "nb": (150.01 + 8 * PIX / 3600 / np.cos(np.deg2rad(2)), 2.01, 150.0)}
+    sigma = 2.0   # uJy / pixel
+    img = np.zeros((NPIX, NPIX))
+    for ra, dec, f in true.values():
+        x, y = w.all_world2pix(ra, dec, 0)
+        t = render_template(psf, os_, float(x), float(y), [(0, 0, 0, 0, 1.0)], cd, hs=7)
+        img[t.iy0:t.iy0 + 15, t.ix0:t.ix0 + 15] += f * t.stamp
+    img += rng.normal(0, sigma, img.shape) + 1.0
+    to_ujy = 1e12 * np.deg2rad(1.0) ** 2 * proj_plane_pixel_area(w)
+    zodi = np.full_like(img, 1.0 / to_ujy)             # background supplied via ZODI model
+    img_mjy = img / to_ujy
+    var = np.full_like(img, (sigma / to_ujy) ** 2)
+
+    # ePSF table: 441 zones on a grid over the image, all with the same Gaussian
+    zx, zy = np.meshgrid(np.linspace(5, NPIX - 5, 21), np.linspace(5, NPIX - 5, 21))
+    n = 441
+    epsf = fits.BinTableHDU.from_columns([
+        fits.Column("XCENTER", "D", array=zx.ravel()), fits.Column("YCENTER", "D", array=zy.ravel()),
+        fits.Column("CWAVE", "D", array=np.full(n, 2.5)), fits.Column("CBAND", "D", array=np.full(n, 0.03)),
+        fits.Column("EPSF", "1089D", dim="(33,33)", array=np.tile(psf.ravel(), (n, 1)))], name="EPSF")
+    epsf.header["OVSMPX"] = 5
+    hdr = w.to_header()
+    hdr["CRPIX1A"], hdr["CRPIX2A"] = 1.0, 1.0
+    prim = fits.PrimaryHDU()
+    prim.header["VERSION"] = "7.0.5"
+    hl = fits.HDUList([prim, fits.ImageHDU(img_mjy.astype("f4"), hdr, name="IMAGE"),
+                       fits.ImageHDU(np.zeros(img.shape, "i4"), name="FLAGS"),
+                       fits.ImageHDU(var.astype("f4"), name="VARIANCE"),
+                       fits.ImageHDU(zodi.astype("f4"), name="ZODI"), epsf])
+    cfg = Config(workdir=str(tmp_path), tile_nside=512, workers=1, prior_mode="none", psf_mode="pipeline")
+    cache = Cache(cfg.work, cfg.spherex_release)
+    hl.writeto(cache.cutout_path("exp1"), overwrite=True)
+    cache.record("exp1", "cutout", cache.cutout_path("exp1"))
+
+    rows = []
+    for k, (src, (ra, dec, f)) in enumerate(true.items()):
+        z = dict(src_id=src, ra=ra, dec=dec, pmra=0.0, pmdec=0.0, parallax=np.nan, ref_epoch=2016.0,
+                 is_gaia=False, is_target=src != "nb", target_row=k,
+                 c1_n=0.0, c1_r=0.0, c1_e1=0.0, c1_e2=0.0, c1_w=1.0,
+                 c2_n=0.0, c2_r=0.0, c2_e1=0.0, c2_e2=0.0, c2_w=0.0)
+        rows.append(z)
+    model = pd.DataFrame(rows)
+    grid = TileGrid(cfg.tile_nside)
+    model["tile"] = grid.tile_of(model.ra.values, model.dec.values)
+    for c in ["flux_g", "flux_r", "flux_z", "flux_w1", "flux_w2", "flux_w3", "flux_w4"]:
+        model[c] = np.nan
+    ids = np.unique(model[model.is_target].tile)
+    cra, cdec = grid.centers(ids)
+    tiles = pd.DataFrame({"tile": ids, "ra": cra, "dec": cdec, "radius_deg": grid.radius_deg(ids), "n_targets": 1})
+    model.to_parquet(cfg.work / "model.parquet")
+    tiles.to_parquet(cfg.work / "tiles.parquet")
+
+    stages._init_worker(cfg)
+    npairs = stages.process_exposure({"obs_id": "exp1", "mjd": 60800.0, "detector": 4})
+    assert npairs >= 1
+    meas = pd.read_parquet(cfg.work / "meas" / "exp1.parquet")
+    assert set(meas.src_id) == {"t1", "t2", "t3"}
+    for _, r in meas.iterrows():
+        f = true[r.src_id][2]
+        assert abs(r.flux_ujy - f) < 4 * r.err_ujy + 0.02 * f, (r.src_id, r.flux_ujy, f, r.err_ujy)
+        assert r.wave_um == 2.5 and r.version == "7.0.5"
+    # t1 has a close neighbour -> more blended / larger error than the isolated t3 at lower flux
+    assert meas.set_index("src_id").loc["t1", "blend_frac"] > meas.set_index("src_id").loc["t3", "blend_frac"]
+    out = stages.collect_stage  # noqa: smoke import

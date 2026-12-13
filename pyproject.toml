@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "spherex-lofar"
+version = "0.1.0"
+description = "Forced photometry of optical (Legacy Surveys) source catalogues on SPHEREx spectral images"
+requires-python = ">=3.10"
+dependencies = [
+  "numpy", "scipy", "astropy", "astropy-healpix", "pandas", "pyarrow",
+  "pyvo", "astroquery", "pyyaml", "requests", "packaging",
+]
+
+[project.optional-dependencies]
+s3 = ["fsspec", "s3fs"]
+tractor = ["tractor"]          # optional reference backend (not required)
+psf = ["photutils"]            # optional empirical ePSF building
+dev = ["pytest"]
+
+[project.scripts]
+sxforce = "spherex_lofar.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
