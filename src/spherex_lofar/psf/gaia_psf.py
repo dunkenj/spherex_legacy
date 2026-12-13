@@ -121,9 +121,14 @@ def _median_chi2(fit: dict) -> float:
     return float(np.median(cr[np.isfinite(cr)])) if np.isfinite(cr).any() else float("nan")
 
 
-def refine(exp, stars: pd.DataFrame, cfg) -> dict:
+def refine(exp, stars: pd.DataFrame, cfg, start: PsfCorrection | None = None,
+           alternatives: tuple[PsfCorrection, ...] = ()) -> dict:
     """{'corr', 'n_in_image', 'n_stars', 'chi2_before', 'chi2_after', 'wave_um'...} for one exposure.
-    chi2_* are median reduced chi^2 per star."""
+    chi2_* are median reduced chi^2 per star; chi2_before is always for the pipeline ePSF.
+
+    start: initial correction for the optimiser (default: the pipeline ePSF, scale 1, no shift).
+    alternatives: extra corrections to evaluate on the same stars; their median chi^2 are returned
+    as 'chi2_alt' (used to choose a fallback when a retried fit is still poor)."""
     ss = choose_stars(exp, stars, cfg)
     base = {"n_in_image": int(ss.n_in_image), "n_stars": int(len(ss.x)),
             "wave_um": float(np.median(exp.epsf.cwave)),
@@ -137,10 +142,79 @@ def refine(exp, stars: pd.DataFrame, cfg) -> dict:
     def cost(p):
         return _robust_cost(fit_star_stamps(exp, ss, corr_of(p), cfg))
 
+    start = start or PsfCorrection()
+    p0 = np.array([np.log(start.scale), start.dx, start.dy])
     before = _median_chi2(fit_star_stamps(exp, ss, PsfCorrection(), cfg))
-    opt = minimize(cost, [0, 0, 0], method="Nelder-Mead",
+    opt = minimize(cost, p0, method="Nelder-Mead",
                    options=dict(xatol=1e-3, fatol=1e-3, maxiter=200,
-                                initial_simplex=np.array([[0, 0, 0], [0.1, 0, 0], [0, 0.1, 0], [0, 0, 0.1]])))
+                                initial_simplex=p0 + np.array([[0, 0, 0], [0.1, 0, 0], [0, 0.1, 0], [0, 0, 0.1]])))
     corr = corr_of(opt.x)
     after = _median_chi2(fit_star_stamps(exp, ss, corr, cfg))
-    return {"corr": corr, "chi2_before": before, "chi2_after": after, **base}
+    out = {"corr": corr, "chi2_before": before, "chi2_after": after, **base}
+    if alternatives:
+        out["chi2_alt"] = [_median_chi2(fit_star_stamps(exp, ss, a, cfg)) for a in alternatives]
+    return out
+
+
+# ----------------------------------------------------------------------------- poor-fit retry
+def band_of(wave_um, tol_um: float = 0.05) -> np.ndarray:
+    """Group exposures by ePSF wavelength: values within tol_um share a band label."""
+    w = np.asarray(wave_um, float)
+    return np.round(w / tol_um) * tol_um
+
+
+def poor_fit_reasons(df: pd.DataFrame, cfg) -> pd.Series:
+    """Why each fitted exposure's correction looks like a failed optimisation ('' = fine).
+
+    Only rows with a fit (finite chi2_before) are judged. A fit is poor if
+      * 'chi2_worse': the refined ePSF fits worse than the pipeline ePSF
+        (chi2_after > (1 + psf_retry_chi2_tol) * chi2_before);
+      * 'scale_outlier': ln(scale) is further than max(psf_retry_nsigma * robust sigma,
+        psf_retry_min_dlnscale) from the median of the other fits in its wavelength band;
+      * 'shift_outlier': the centroid shift exceeds psf_retry_max_shift_pix.
+    The band median/sigma use only fits that pass the chi2 and shift tests."""
+    reasons = pd.Series("", index=df.index, dtype=object)
+    fitted = np.isfinite(df.chi2_before.to_numpy(float))
+    if not fitted.any():
+        return reasons
+    d = df[fitted]
+    worse = d.chi2_after > (1.0 + cfg.psf_retry_chi2_tol) * d.chi2_before
+    shift = np.hypot(d.dx, d.dy) > cfg.psf_retry_max_shift_pix
+    lns = np.log(d.scale.astype(float))
+    band = pd.Series(band_of(d.wave_um), index=d.index)
+    scale_out = pd.Series(False, index=d.index)
+    for b in band.unique():
+        inb = band == b
+        ref = lns[inb & ~worse & ~shift]
+        if len(ref) < 3:                       # too few in band: compare with all clean fits
+            ref = lns[~worse & ~shift]
+        if len(ref) < 3:
+            continue
+        med = np.median(ref)
+        sig = 1.4826 * np.median(np.abs(ref - med))
+        lim = max(cfg.psf_retry_nsigma * sig, cfg.psf_retry_min_dlnscale)
+        scale_out[inb] = np.abs(lns[inb] - med) > lim
+    for mask, name in ((worse, "chi2_worse"), (scale_out, "scale_outlier"), (shift, "shift_outlier")):
+        idx = mask[mask].index
+        reasons[idx] = [f"{r},{name}" if r else name for r in reasons[idx]]
+    return reasons
+
+
+def reference_corrections(df: pd.DataFrame, good: np.ndarray, min_ref: int = 3) -> pd.DataFrame:
+    """Average correction of the good fits, per wavelength band (all good fits if a band has fewer
+    than min_ref). Returns columns ref_scale (geometric mean via median of ln), ref_dx, ref_dy, ref_n."""
+    good = np.asarray(good, bool)
+    band = band_of(df.wave_um)
+    g = df[good]
+    gb = band[good]
+    out = pd.DataFrame(index=df.index, columns=["ref_scale", "ref_dx", "ref_dy", "ref_n"], dtype=float)
+
+    def summarise(sub):
+        return (float(np.exp(np.median(np.log(sub.scale.astype(float))))),
+                float(np.median(sub.dx)), float(np.median(sub.dy)), len(sub))
+
+    glob = summarise(g) if len(g) else (1.0, 0.0, 0.0, 0)
+    for b in np.unique(band):
+        sub = g[gb == b]
+        out.loc[band == b] = summarise(sub) if len(sub) >= min_ref else glob
+    return out

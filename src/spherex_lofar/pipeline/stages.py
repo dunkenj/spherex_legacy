@@ -128,8 +128,82 @@ def _psf_one(rec: dict):
     c = res.pop("corr")
     out = {**res, "obs_id": obs, "scale": c.scale, "dx": c.dx, "dy": c.dy,
            "max_stars": cfg.psf_max_stars, "stamp_hs": cfg.psf_stamp_halfsize_pix}
+    out["psf_status"] = "fit" if np.isfinite(out["chi2_before"]) else "too_few_stars"
     (cfg.work / "psf_corr" / f"{safe_name(obs)}.json").write_text(json.dumps(out))
     return obs
+
+
+def _psf_retry_one(task: dict):
+    """Refit one poor exposure from the band-average correction; keep the first fit for provenance."""
+    cfg, stars, cache = _G["cfg"], _G["stars"], _G["cache"]
+    rec, first, ref = task["rec"], task["first"], task["ref"]
+    obs = str(rec["obs_id"])
+    exp = Exposure.load(cache.cutout_path(obs), cache.psf_path(obs), obs, rec["mjd"], cfg.subtract_zodi, cfg.ignore_flag_bits)
+    start = PsfCorrection(*ref)
+    res = gaia_psf.refine(exp, stars, cfg, start=start, alternatives=(start,))
+    c = res.pop("corr")
+    chi2_ref = res.pop("chi2_alt")[0]
+    out = {**res, "obs_id": obs, "scale": c.scale, "dx": c.dx, "dy": c.dy,
+           "max_stars": cfg.psf_max_stars, "stamp_hs": cfg.psf_stamp_halfsize_pix,
+           "retried": True, "retry_reason": task["reason"],
+           "first_scale": first["scale"], "first_dx": first["dx"], "first_dy": first["dy"],
+           "first_chi2_after": first["chi2_after"],
+           "start_scale": start.scale, "start_dx": start.dx, "start_dy": start.dy, "chi2_ref": chi2_ref}
+    # Judge the retried fit against the same population as the first pass.
+    pop = task["population"].copy()
+    pop.loc[obs, list(pop.columns)] = [float(out[k]) for k in pop.columns]
+    still_poor = gaia_psf.poor_fit_reasons(pop, cfg).loc[obs]
+    out["retry_still_poor"] = still_poor
+    out.update(retry_scale=out["scale"], retry_dx=out["dx"], retry_dy=out["dy"], retry_chi2_after=out["chi2_after"])
+    if not still_poor:
+        out["psf_status"] = "retry_ok"
+    elif chi2_ref <= out["chi2_before"]:           # band average fits better than the pipeline ePSF
+        out.update(scale=start.scale, dx=start.dx, dy=start.dy, chi2_after=chi2_ref, psf_status="fallback_ref")
+    else:
+        out.update(scale=1.0, dx=0.0, dy=0.0, chi2_after=out["chi2_before"], psf_status="fallback_pipeline")
+    (cfg.work / "psf_corr" / f"{safe_name(obs)}.json").write_text(json.dumps(out))
+    return obs, out["psf_status"]
+
+
+def _psf_run(cfg, stars, fn, items):
+    if cfg.workers <= 1 or len(items) <= 1:
+        _psf_init(cfg, stars)
+        return [fn(i) for i in items]
+    with ProcessPoolExecutor(cfg.workers, initializer=_psf_init, initargs=(cfg, stars)) as ex:
+        return list(ex.map(fn, items, chunksize=4))
+
+
+def _psf_retry_pass(cfg, stars, recs, out_dir):
+    """Find failed optimisations among the current corrections and refit them (see gaia_psf.poor_fit_reasons)."""
+    rows = {str(r["obs_id"]): r for r in recs}
+    js = {}
+    for obs in rows:
+        f = out_dir / f"{safe_name(obs)}.json"
+        if f.exists():
+            js[obs] = json.loads(f.read_text())
+    if not js:
+        return
+    df = pd.DataFrame.from_dict(js, orient="index")
+    cols = ["chi2_before", "chi2_after", "scale", "dx", "dy", "wave_um"]
+    pop = df[cols].astype(float)
+    reasons = gaia_psf.poor_fit_reasons(pop, cfg)
+    retried = df["retried"].fillna(False).astype(bool) if "retried" in df else pd.Series(False, index=df.index)
+    poor = (reasons != "") & ~retried
+    fitted = np.isfinite(pop.chi2_before.to_numpy())
+    good = fitted & (reasons == "").to_numpy() & ~retried.to_numpy()
+    ref = gaia_psf.reference_corrections(pop, good)
+    if not poor.any():
+        print("PSF retry: no poor fits")
+        return
+    tasks = [{"rec": rows[o], "reason": reasons[o], "first": js[o],
+              "ref": tuple(ref.loc[o, ["ref_scale", "ref_dx", "ref_dy"]].astype(float)),
+              "population": pop} for o in poor[poor].index]
+    print(f"PSF retry: {len(tasks)} poor fit(s), refitting from the band-average correction")
+    for obs, status in _psf_run(cfg, stars, _psf_retry_one, tasks):
+        j = json.loads((out_dir / f"{safe_name(obs)}.json").read_text())
+        print(f"  {obs} ({j['wave_um']:.2f} um, {j['retry_reason']}): first scale={j['first_scale']:.3f} "
+              f"chi2 {j['chi2_before']:.3f}->{j['first_chi2_after']:.3f}; start scale={j['start_scale']:.3f} -> "
+              f"{status}: scale={j['scale']:.3f} dx={j['dx']:+.3f} dy={j['dy']:+.3f} chi2_after={j['chi2_after']:.3f}")
 
 
 def psf(cfg, qa=False, qa_only=False, qa_n=None, force=False):
@@ -148,16 +222,14 @@ def psf(cfg, qa=False, qa_only=False, qa_n=None, force=False):
     if not qa_only:
         todo = [r for r in recs if force or not _psf_json_current(out / f"{safe_name(r['obs_id'])}.json", cfg)]
         print(f"PSF fits: {len(todo)} to do, {len(recs) - len(todo)} up to date")
-        if cfg.workers <= 1 or len(todo) <= 1:
-            _psf_init(cfg, stars)
-            for r in todo:
-                _psf_one(r)
-        else:
-            with ProcessPoolExecutor(cfg.workers, initializer=_psf_init, initargs=(cfg, stars)) as ex:
-                list(ex.map(_psf_one, todo, chunksize=4))
+        _psf_run(cfg, stars, _psf_one, todo)
+        if cfg.psf_retry:
+            _psf_retry_pass(cfg, stars, recs, out)
     rows = [json.loads(f.read_text()) for f in sorted(out.glob("*.json"))]
     if rows:
         df = pd.DataFrame(rows)
+        status = np.where(np.isfinite(df.chi2_before.astype(float)), "fit", "too_few_stars")
+        df["psf_status"] = df["psf_status"].fillna(pd.Series(status, index=df.index)) if "psf_status" in df else status
         df.to_csv(cfg.work / "psf_corr_summary.csv", index=False)
         print(f"summary: {cfg.work / 'psf_corr_summary.csv'} ({len(df)} exposures)")
     if qa or qa_only:

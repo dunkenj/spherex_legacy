@@ -113,3 +113,48 @@ def test_qa_png_written(tmp_path):
     rows = pd.DataFrame([dict(wave_um=1.0, scale=1.1, dx=0, dy=0, chi2_before=3.0, chi2_after=1.1, n_stars=50),
                          dict(wave_um=2.0, scale=1.2, dx=0, dy=0, chi2_before=3.0, chi2_after=1.1, n_stars=50)])
     assert make_summary_png(rows, tmp_path / "s.png").exists()
+
+
+def _corr_table():
+    """Two bands of healthy fits plus one failed optimisation in band 2."""
+    rng = np.random.default_rng(1)
+    n = 20
+    rows = []
+    for w, s in ((0.91, 0.75), (4.69, 0.82)):
+        for _ in range(n):
+            rows.append(dict(wave_um=w, scale=s * np.exp(rng.normal(0, 0.02)), dx=rng.normal(0, 0.02),
+                             dy=rng.normal(0, 0.02), chi2_before=3.0, chi2_after=2.0))
+    rows.append(dict(wave_um=4.69, scale=0.079, dx=-0.47, dy=0.13, chi2_before=1.08, chi2_after=1.90))  # bad
+    rows.append(dict(wave_um=4.69, scale=0.821, dx=0.04, dy=0.0, chi2_before=1.007, chi2_after=1.008))  # ~equal: fine
+    rows.append(dict(wave_um=0.91, scale=1.0, dx=0.0, dy=0.0, chi2_before=np.nan, chi2_after=np.nan))   # too few stars
+    return pd.DataFrame(rows, index=[f"e{i}" for i in range(len(rows))])
+
+
+def test_poor_fit_reasons_flags_only_failed_fit():
+    df = _corr_table()
+    r = gaia_psf.poor_fit_reasons(df, Config())
+    bad = df.index[-3]
+    assert set(r[bad].split(",")) == {"chi2_worse", "scale_outlier", "shift_outlier"}
+    assert (r.drop(bad) == "").all()
+
+
+def test_reference_corrections_per_band():
+    df = _corr_table()
+    r = gaia_psf.poor_fit_reasons(df, Config())
+    good = np.isfinite(df.chi2_before.to_numpy()) & (r == "").to_numpy()
+    ref = gaia_psf.reference_corrections(df, good)
+    bad = df.index[-3]
+    assert abs(ref.loc[bad, "ref_scale"] - 0.82) < 0.02 and abs(ref.loc[bad, "ref_dx"]) < 0.02
+    assert abs(ref.loc[df.index[0], "ref_scale"] - 0.75) < 0.02
+    assert ref.loc[bad, "ref_n"] == 21                   # 20 healthy + the ~equal one, not the bad one
+
+
+def test_refine_from_start_point_and_alternatives():
+    exp, stars, g = _scene(scale=1.2)
+    cfg = Config(psf_max_stars=60)
+    alt = PsfCorrection(1.15, 0.0, 0.0)
+    res = gaia_psf.refine(exp, stars, cfg, start=alt, alternatives=(alt, PsfCorrection()))
+    assert abs(res["corr"].scale - 1.2) < 0.05
+    c_alt, c_pipe = res["chi2_alt"]
+    assert c_alt < c_pipe            # (optimiser minimises a robust cost, not the median chi2)
+    assert abs(c_pipe - res["chi2_before"]) < 1e-12

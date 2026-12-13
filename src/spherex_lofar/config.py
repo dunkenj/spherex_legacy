@@ -47,6 +47,13 @@ class Config:
     psf_max_stars: int = 100          # use only the brightest unsaturated stars per exposure (<=0: no limit)
     psf_stamp_halfsize_pix: int = 5   # star stamp half-size used for the PSF fit
     psf_qa_n: int = 6                 # number of exposures (spread in wavelength) in QA images
+    # poor-fit retry: a failed optimisation is refitted from the average correction of the other
+    # exposures in its wavelength band; if still poor, the better of that average and the pipeline ePSF is used
+    psf_retry: bool = True
+    psf_retry_chi2_tol: float = 0.05  # poor if chi2_after > (1 + tol) * chi2_before
+    psf_retry_nsigma: float = 8.0     # poor if |ln scale - band median| > nsigma * robust sigma ...
+    psf_retry_min_dlnscale: float = 0.1  # ... and > this (floor; ~10% in scale)
+    psf_retry_max_shift_pix: float = 0.25  # poor if centroid shift exceeds this
     # photometry
     stamp_halfsize_pix: int = 7
     point_like_r_arcsec: float = 1.0
