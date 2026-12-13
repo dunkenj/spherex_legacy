@@ -60,6 +60,9 @@ gaia_gmag_range: [12.0, 17.5]
 gaia_isolation_arcsec: 30.0
 gaia_ruwe_max: 1.4
 psf_min_stars: 8
+psf_max_stars: 100            # use only the brightest unsaturated stars per exposure (0 = no limit); main speed knob
+psf_stamp_halfsize_pix: 5     # star stamp half-size for the PSF fit
+psf_qa_n: 6                   # exposures (spread in wavelength) shown by `sxforce psf --qa`
 
 # ---- photometry (linear solver) ---------------------------------------------
 stamp_halfsize_pix: 7

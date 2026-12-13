@@ -99,30 +99,98 @@ def _gaia_footprint(cfg, cache, tiles, model) -> pd.DataFrame:
     return pd.concat(frames).drop_duplicates("source_id").reset_index(drop=True)
 
 
-def psf(cfg):
-    if cfg.psf_mode == "pipeline":
-        print("psf_mode=pipeline: nothing to do")
-        return
-    cache = Cache(cfg.work, cfg.spherex_release)
+def _psf_stars(cfg, cache) -> pd.DataFrame:
     tiles = pd.read_parquet(cfg.work / "tiles.parquet")
     model = pd.read_parquet(cfg.work / "model.parquet")
     gaia = _gaia_footprint(cfg, cache, tiles, model)
     stars = gaia_psf.select_psf_stars(gaia, cfg)
     keep = gaia_psf.isolation_mask(stars.ra, stars.dec, gaia.ra, gaia.dec, cfg.gaia_isolation_arcsec)
-    stars = stars[keep].reset_index(drop=True)
-    print(f"{len(stars)} isolated Gaia PSF stars")
+    return stars[keep].reset_index(drop=True)
+
+
+def _psf_json_current(f: Path, cfg) -> bool:
+    """A correction file is reusable only if it was made with the current star-selection settings."""
+    if not f.exists():
+        return False
+    j = json.loads(f.read_text())
+    return j.get("max_stars") == cfg.psf_max_stars and j.get("stamp_hs") == cfg.psf_stamp_halfsize_pix
+
+
+def _psf_init(cfg, stars):
+    _G["cfg"], _G["stars"], _G["cache"] = cfg, stars, Cache(cfg.work, cfg.spherex_release)
+
+
+def _psf_one(rec: dict):
+    cfg, stars, cache = _G["cfg"], _G["stars"], _G["cache"]
+    obs = str(rec["obs_id"])
+    exp = Exposure.load(cache.cutout_path(obs), cache.psf_path(obs), obs, rec["mjd"], cfg.subtract_zodi, cfg.ignore_flag_bits)
+    res = gaia_psf.refine(exp, stars, cfg)
+    c = res.pop("corr")
+    out = {**res, "obs_id": obs, "scale": c.scale, "dx": c.dx, "dy": c.dy,
+           "max_stars": cfg.psf_max_stars, "stamp_hs": cfg.psf_stamp_halfsize_pix}
+    (cfg.work / "psf_corr" / f"{safe_name(obs)}.json").write_text(json.dumps(out))
+    return obs
+
+
+def psf(cfg, qa=False, qa_only=False, qa_n=None, force=False):
+    """Per-exposure PSF corrections (brightest unsaturated Gaia stars, <= psf_max_stars), plus optional QA PNGs."""
+    if cfg.psf_mode == "pipeline":
+        print("psf_mode=pipeline: nothing to do")
+        return
+    cache = Cache(cfg.work, cfg.spherex_release)
+    stars = _psf_stars(cfg, cache)
+    print(f"{len(stars)} isolated Gaia PSF candidate stars in the footprint "
+          f"(using the brightest <= {cfg.psf_max_stars} unsaturated per exposure)")
     plan_df = pd.read_parquet(cfg.work / "fetch_plan.parquet")
     out = cfg.work / "psf_corr"
     out.mkdir(exist_ok=True)
-    for r in plan_df.itertuples():
-        f = out / f"{safe_name(r.obs_id)}.json"
-        if f.exists() or not cache.has(str(r.obs_id)):
-            continue
-        exp = Exposure.load(cache.cutout_path(r.obs_id), cache.psf_path(r.obs_id), r.obs_id, r.mjd,
-                            cfg.subtract_zodi, cfg.ignore_flag_bits)
-        res = gaia_psf.refine(exp, stars, cfg)
-        c = res.pop("corr")
-        f.write_text(json.dumps({**res, "scale": c.scale, "dx": c.dx, "dy": c.dy}))
+    recs = [r for r in plan_df.to_dict("records") if cache.has(str(r["obs_id"]))]
+    if not qa_only:
+        todo = [r for r in recs if force or not _psf_json_current(out / f"{safe_name(r['obs_id'])}.json", cfg)]
+        print(f"PSF fits: {len(todo)} to do, {len(recs) - len(todo)} up to date")
+        if cfg.workers <= 1 or len(todo) <= 1:
+            _psf_init(cfg, stars)
+            for r in todo:
+                _psf_one(r)
+        else:
+            with ProcessPoolExecutor(cfg.workers, initializer=_psf_init, initargs=(cfg, stars)) as ex:
+                list(ex.map(_psf_one, todo, chunksize=4))
+    rows = [json.loads(f.read_text()) for f in sorted(out.glob("*.json"))]
+    if rows:
+        df = pd.DataFrame(rows)
+        df.to_csv(cfg.work / "psf_corr_summary.csv", index=False)
+        print(f"summary: {cfg.work / 'psf_corr_summary.csv'} ({len(df)} exposures)")
+    if qa or qa_only:
+        psf_qa(cfg, cache, stars, plan_df, qa_n or cfg.psf_qa_n)
+
+
+def psf_qa(cfg, cache, stars, plan_df, n: int):
+    """Before/after PNGs for n exposures spread evenly in wavelength, plus a wavelength-trend summary."""
+    from ..psf.qa import make_qa_png, make_summary_png
+    corr_dir = cfg.work / "psf_corr"
+    rows = [json.loads(f.read_text()) for f in sorted(corr_dir.glob("*.json"))]
+    df = pd.DataFrame(rows)
+    if df.empty or "wave_um" not in df:
+        print("No PSF corrections with wavelength information: run `sxforce psf --force` first.")
+        return
+    qa_dir = cfg.work / "psf_qa"
+    qa_dir.mkdir(exist_ok=True)
+    make_summary_png(df, qa_dir / "psf_summary.png")
+    elig = df[df.n_stars >= cfg.psf_min_stars].sort_values("wave_um").reset_index(drop=True)
+    if elig.empty:
+        print("No exposures with enough PSF stars for QA images.")
+        return
+    pick = np.unique(np.linspace(0, len(elig) - 1, min(n, len(elig))).round().astype(int))
+    mjd = dict(zip(plan_df.obs_id.astype(str), plan_df.mjd))
+    for i in pick:
+        r = elig.iloc[i]
+        obs = str(r.obs_id)
+        exp = Exposure.load(cache.cutout_path(obs), cache.psf_path(obs), obs, mjd[obs], cfg.subtract_zodi, cfg.ignore_flag_bits)
+        ss = gaia_psf.choose_stars(exp, stars, cfg)
+        path = qa_dir / f"{safe_name(obs)}_psfqa.png"
+        make_qa_png(exp, ss, PsfCorrection(r.scale, r.dx, r.dy), cfg, path)
+        print(f"  QA {r.wave_um:.2f} um -> {path}")
+    print(f"QA images in {qa_dir}")
 
 
 # ----------------------------------------------------------------------------- photometry

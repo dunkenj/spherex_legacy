@@ -9,7 +9,7 @@ description = "Forced photometry of optical (Legacy Surveys) source catalogues o
 requires-python = ">=3.10"
 dependencies = [
   "numpy", "scipy", "astropy", "astropy-healpix", "pandas", "pyarrow",
-  "pyvo", "astroquery", "pyyaml", "requests", "packaging",
+  "pyvo", "astroquery", "pyyaml", "requests", "packaging", "matplotlib",
 ]
 
 [project.optional-dependencies]

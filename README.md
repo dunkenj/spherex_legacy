@@ -10,7 +10,8 @@ sxforce prepare -c my.yaml                     # LS + targets -> model/tiles
 sxforce index   -c my.yaml                     # archive queries (cached)
 sxforce plan    -c my.yaml                     # request count + estimated download size
 sxforce fetch   -c my.yaml                     # resumable downloads
-sxforce psf     -c my.yaml                     # Gaia-refined PSF per exposure (psf_mode: gaia_refined)
+sxforce psf     -c my.yaml                     # Gaia-refined PSF per exposure (brightest <= psf_max_stars unsaturated stars)
+sxforce psf     -c my.yaml --qa                # ... plus before/after PNGs in <workdir>/psf_qa (--qa-only, --qa-n 8, --force)
 sxforce phot    -c my.yaml                     # forced photometry
 sxforce collect -c my.yaml                     # work/spectra.parquet (long format, one row per source x exposure)
 pytest                                          # synthetic tests (no network needed)

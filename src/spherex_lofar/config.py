@@ -44,6 +44,9 @@ class Config:
     gaia_isolation_arcsec: float = 30.0
     gaia_ruwe_max: float = 1.4
     psf_min_stars: int = 8
+    psf_max_stars: int = 100          # use only the brightest unsaturated stars per exposure (<=0: no limit)
+    psf_stamp_halfsize_pix: int = 5   # star stamp half-size used for the PSF fit
+    psf_qa_n: int = 6                 # number of exposures (spread in wavelength) in QA images
     # photometry
     stamp_halfsize_pix: int = 7
     point_like_r_arcsec: float = 1.0

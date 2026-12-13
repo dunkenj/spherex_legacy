@@ -17,7 +17,11 @@ low-resolution 0.75-5 micron spectrum per source. Primary use: LoTSS-DR2 optical
   image); ePSF table stored once per exposure; SQLite manifest; atomic writes; resumable.
 - **PSF:** pipeline EPSF (nearest of 441 zones; 33x33, 5x oversampled) by default; optional per-exposure
   Gaia refinement (width scale + centroid shift fitted on isolated Gaia stars, PM-propagated to the
-  exposure MJD). Empirical stacked ePSF is a later milestone.
+  exposure MJD). Per exposure only the brightest unsaturated stars are used (`psf_max_stars`, default 100;
+  stars with masked core pixels are skipped), each fitted independently on a small stamp (closed-form
+  flux + local background), soft-L1 loss. `sxforce psf --qa` writes before/after PNGs for `psf_qa_n`
+  exposures spread in wavelength plus a scale/shift/chi2-vs-wavelength summary and
+  `psf_corr_summary.csv`. Empirical stacked ePSF is a later milestone.
 - **Priors:** weak LS-SED priors (g,r,z,W1-W4 interpolated to the channel wavelength) so crowded
   faint sources are regularised while bright ones are data-dominated.
 
