@@ -1,0 +1,283 @@
+# Plan: deblended SPHEREx photometry for all LS sources in a sweep
+
+Status (2026-12-18): revised proposal with the decisions in section 7 folded in. P0 (Sersic
+renderer fix) and P1 (direct solver) are implemented and have passed their gates; results in
+section 6. Everything from P2 on is still to do.
+
+## 1. Goal and approach
+
+Produce per-exposure deblended SPHEREx DR1 photometry for **all LS sources in one Legacy Surveys
+sweep, or a sub-area of one**, for any LS release (DR8, DR9, DR10). The only input catalogue is the
+sweep itself: no external target list, and no survey-specific (e.g. radio) logic in the package.
+Cross-matching to other catalogues is a downstream join on `src_id` or position.
+
+Approach:
+
+1. **One sweep per run.** Each run's catalogue and outputs correspond one-to-one with a sweep file.
+   Sweeps are independent jobs, so a cluster runs them in parallel; on one machine they run one
+   after another. Neighbouring sweep files are read only for the margin sources.
+2. **Direct sparse solver** (CHOLMOD via `scikit-sparse`, SuperLU fallback) with an active-set loop
+   for the non-negativity constraints. Measured **~100x faster** than the current `lsq_linear` on a
+   real EN1 fit, with the same solution.
+3. **Every source in the sweep is fitted.** Per-exposure rows are written for sources whose fluxes
+   are constrained mainly by data, chosen by an **`info_frac` threshold**. A channel-binned spectrum
+   is written for every source.
+4. **`nonneg: neighbours_only`.** Sources owned by the sweep are unconstrained (unbiased, stackable);
+   margin sources from neighbouring sweeps are clamped at >= 0.
+5. **Streaming image loop:** fetch, PSF refinement, fit every tile the image touches, write, delete.
+   Peak disk is a few images.
+6. **Next upgrade:** a two-pass prior (pass-1 spectra become the pass-2 prior), with a per-sweep
+   image cache.
+
+## 2. Measured baseline (EN1 sweep subset, M1 Pro, 1 BLAS thread per worker)
+
+| Quantity | Value |
+|---|---|
+| Model (LS DR8 north) source density | ~60k / deg^2 (~0.18 sources per 6.15" pixel) |
+| Images per sky position (DR1) | ~270 |
+| Image cutout (1.27 deg) / ePSF table per image | 5.5 MB / 3.6 MB (ePSF = 40% of downloaded bytes) |
+| One (exposure, tile) fit: unknowns / pixels | 6,778 / 20,409 (ROI = tile + 60" margin) |
+| ... `lsq_linear` trf+LSMR (current) | 19.5 s: 11 trf iterations, ~96k sparse mat-vecs |
+| ... normal matrix | 90k non-zeros (13 per column); built in 0.01 s |
+| ... sparse LU (SuperLU, MMD ordering), unconstrained | 0.12 s |
+| ... active-set NNLS using the same LU (4 solves, KKT-verified) | 0.19 s; cost 5.7e-7 *lower* than trf; fluxes agree to < 0.003 uJy |
+| ... exact marginal variances, 95 sources | 0.08 s (~0.85 ms per source) |
+| Template rendering, 6,777 sources | 1.5 s (now the dominant cost once the solver is fixed) |
+| Image load + setup | ~0.9 s per image |
+| Reporting 1 vs 1,345 sources in a tile | same fit time (19-20 s): reporting only selects output rows |
+
+## 3. Design
+
+### 3.1 Catalogue (sweep-only, release-agnostic)
+
+- New stage `prepare` (replaces the target-matching version):
+  - input: one sweep file plus an optional sub-area box (RA/Dec limits) within it;
+  - reads the release schema through `catalog/ls_io` (DR8/DR9/DR10 column maps; DR9/DR10 `SHAPE_R/E1/E2`
+    and `SERSIC` as well as DR8 `shapeexp_*`/`shapedev_*`);
+  - writes `model.parquet` with an `owned` flag: True inside the sweep's own boundary (or the
+    sub-area), False for margin sources.
+- Ownership:
+  - the sweep boundary is the sweep's RA/Dec box (sweeps tile the sky without overlap within a
+    photometric system);
+  - for a sub-area, the box given;
+  - every owned source is reported by exactly one run.
+- **Margins:** sources within `margin_arcsec` (+ stamp) of the boundary come from the neighbouring
+  sweep files of the same release and system (paths derived from the sweep naming scheme, or given
+  explicitly). They are modelled and never reported.
+- **North/south systems** (DR8, DR9): a configurable `photsys_rule`, by default the LS convention
+  (north = Dec > 32.375 and north Galactic cap). Sources not of the run's system are dropped before
+  modelling, so the two systems never both model the same galaxy.
+- The `targets`, `target_*_col` and `target_match_radius_arcsec` config keys, and target matching
+  in `flag_targets`, are removed. `is_target` is replaced by `owned`.
+
+### 3.2 Work units and streaming
+
+- **Tiles:** nside-256 HEALPix tiles that contain owned sources. Each owned source belongs to one
+  tile, and is reported from that tile's fit.
+- **Image loop (new `sxforce run` stage, also runnable as the existing separate stages):**
+  ```
+  index (per sweep; cached) -> plan (one cutout per image covering image ∩ sweep tiles + margin)
+  fetch thread pool  ──> bounded on-disk queue (max_images / max_gb) ──> worker processes:
+        load -> PSF refine (Gaia stars in the cutout) -> render templates once per image
+             -> for each sweep tile overlapping the image: solve, write rows for owned sources
+             -> write meas/<image>.parquet + psf_corr/<image>.json, mark done, delete cutout + ePSF
+  ```
+  Peak disk is ~`2 x workers` images (~0.5 GB). Resumable through per-image `.done` markers.
+- **One sweep at a time.** An image that overlaps several sweeps is fetched once per sweep (ePSF
+  table included), about 2.7x on average. Accepted for the cleaner per-sweep bookkeeping and the
+  independence of sweep jobs.
+- **Gaia stars** for PSF refinement:
+  - default `gaia_source: ls`, i.e. the Gaia columns in the sweep itself, with no network query and
+    the same catalogue version as the model;
+  - `archive` (Gaia DR3 query) stays an option.
+
+### 3.3 Fit
+
+- `fit_linear`:
+  - build `N = A^T W A + P` and `r = A^T W d + P mu` (sparse), factorise with CHOLMOD
+    (`sksparse.cholmod`, supernodal, AMD/METIS ordering) and solve;
+  - SuperLU is the fallback when `scikit-sparse` is not importable or the factorisation reports
+    non-positive-definite.
+- **Non-negativity** (`nonneg: neighbours_only` default; `all` and `none` kept):
+  - bounds apply only to margin sources;
+  - solved with block-principal-pivoting BVLS, re-factorising only the free set; usually 1-3
+    factorisations, since few margin sources are bound;
+  - KKT check at exit; fall back to `lsq_linear` (recorded in `solver_status`) if it fails.
+- **Errors:** a local-block approximation extended to second neighbours, checked against exact
+  marginal variances (factor solves) on a random sample of sources per tile, logged as a ratio.
+- **Rendering:**
+  - render each source once per image, not once per tile ROI;
+  - batch all point-like sources into one `map_coordinates` call;
+  - cache the FFT of each ePSF zone;
+  - Numba for the extended-source inner loop if still needed.
+
+### 3.4 Outputs (per sweep)
+
+- `exposures.parquet`: one row per image (int32 index, image_id, obs_id, mjd, detector, psf_mode,
+  psf_scale/shift, version) and one per (image, tile) for background, solver status and n_free.
+- `meas/<image>.parquet` -> `spectra/` (per-exposure rows; float32, ~40 bytes per row):
+  - src_id, image index, tile, wave, bandwidth, flux, err, chi2_red, npix, blend_frac, max_corr and
+    its neighbour id, valid_frac, template_total;
+  - prior mean, `info_frac`, flags (outlier, maskbits-derived).
+  Written only for owned sources with `info_frac >= info_frac_min`.
+- `spectra_binned.parquet`: every owned source, 102 channels x (inverse-variance-weighted flux,
+  err, n, mean info_frac).
+
+## 4. Evaluation of limitations and how the plan handles them
+
+### 4.1 Catalogue and model (scientific)
+
+1. **North/south duplication** (DR8/DR9): handled by `photsys_rule` (3.1). DR10 south-only runs
+   skip it. Gate in P3.
+2. **Shredded large galaxies and bright stars.**
+   - LS components of one large galaxy are degenerate in 6" pixels, and flux moves between them
+     from image to image.
+   - Bright-star wings extend past the 7-pixel stamp.
+   - Plan: flag rows from `maskbits` (SGA/LSLGA large galaxy, BRIGHT/MEDIUM star); size stamps from
+     flux as well as shape; option to merge components inside an SGA ellipse into one parameter.
+3. **Optical shapes and COMP weights used at 1-5 um** (colour gradients). Matters only for galaxies
+   SPHEREx resolves. Documented limitation; option to free bulge and disc amplitudes for COMP with
+   r_e > ~3".
+4. **NIR-bright sources missing from the sweep** (very red, optically faint). Their flux goes to
+   neighbours or the background. They are visible in chi2 and residual statistics; documented.
+5. **Release differences** (DR8 vs DR9/DR10 shape parameterisation, Sersic index, Gaia DR2 vs EDR3
+   epochs): handled by the column maps in `ls_io`. Unit tests per release with sample rows.
+
+### 4.2 Data volume and streaming (practical)
+
+6. **Repeat downloads across sweeps** (decision: one sweep per run). Each pixel is downloaded about
+   once per sweep (plus margin); ePSF tables ~2.7x. Accepted. The optional S3/HTTP range-read backend
+   (fetch only the ePSF zones needed) reduces the ePSF share.
+7. **Two-pass prior vs deleting images after use** (next upgrade, P5):
+   - `keep_sweep_cache` keeps the sweep's cutouts (~50 GB for a full sweep) until pass 2 finishes;
+   - if disk is short, pass 2 re-streams the images instead (2x downloads).
+   - The prior for margin sources must come from somewhere:
+     - pass 1 writes margin-source fluxes to a side table;
+     - the pass-2 prior for a margin source uses the neighbouring sweep's pass-1 spectra if that
+       sweep is done, otherwise this sweep's own pass-1 values (less complete, since only part of
+       the source's ROI is fitted), otherwise the LS-SED prior.
+   - Storing per-(image, tile) normal equations instead was rejected: ~150 GB per sweep, more than
+     the pixels.
+8. **IRSA throughput** at many sweeps: S3 backend and running next to the open-data bucket
+   (optional P6). For single sweeps the cutout service with 4-8 fetch workers is sufficient.
+
+### 4.3 Fit speed and numerics
+
+9. **Active-set convergence.** Block principal pivoting with a KKT check and a `lsq_linear`
+   fallback. The problem is strictly convex (every source has a prior with finite width), so the
+   solution is unique.
+10. **Normal equations square the condition number.** Safe in float64 with the prior bounding the
+    smallest eigenvalue, up to max_corr ~0.9999. Residual check `||A^T W (d - A x) - P (x - mu)||`
+    per tile, with sparse QR for tiles that fail.
+11. **Unconstrained owned sources** (`neighbours_only`):
+    - degenerate pairs can go strongly positive and negative together;
+    - the prior limits this, and `max_corr` plus its neighbour id flag it;
+    - fluxes are unbiased but may be negative, so downstream SED fitting must accept negative
+      values.
+12. **CHOLMOD dependency.**
+    - `scikit-sparse` needs SuiteSparse; conda-forge has it, but cluster `pip` installs may lack
+      the library;
+    - it is an optional extra (`pip install sxforce[cholmod]`) with the SuperLU fallback always
+      available;
+    - the solver used is logged in `exposures.parquet`.
+13. **Exact errors for every owned source cost more than the solve** (~0.85 ms per source). Local
+    second-neighbour approximation plus sampled exact checks (3.3); exact variances for rows near
+    the `info_frac` threshold if the check shows bias.
+14. **Rendering after the solver fix:** an estimated 3-5x from the 3.3 changes, with Numba as a
+    fallback.
+15. **JAX:** not used.
+    - It has no sparse direct solver on CPU, and CG faces the same conditioning that makes LSMR take
+      ~4,400 iterations.
+    - A dense Cholesky of 6.8k unknowns (~0.5-1 s) is slower than the sparse solve.
+    - `jax.scipy.ndimage.map_coordinates` supports only order <= 1 (we use cubic), and variable
+      stamp sizes force recompilation.
+    - The Apple Metal backend is experimental.
+    - Revisit only for an NVIDIA-GPU deployment.
+16. **Memory per worker.** Each worker reads only the catalogue rows overlapping its current image
+    (from `model.parquet`, read once per worker, or row groups sorted by tile). A full sweep
+    catalogue is ~1.7M rows (~400 MB): with 8 workers on 16 GB, read by row group.
+
+### 4.4 Statistical properties of the products (scientific)
+
+17. **Confusion and the prior.** At ~5 pixels per source, faint fluxes lean on the LS-SED prior
+    (linear in log lambda over grz+W1-W4, flat beyond).
+    - `info_frac = 1 - var_post/var_prior` per row, and the prior mean, are stored;
+    - per-exposure rows require `info_frac >= info_frac_min`;
+    - the default threshold (around 0.5) is calibrated in P2 from the EN1 subset: the fraction of
+      sources kept vs magnitude, and the scatter of kept rows about each source's running median;
+    - the binned product keeps every source, with its mean info_frac.
+18. **Error floor and correlations.** A fractional systematic term, calibrated from the
+    repeatability of Gaia stars at fixed wavelength across exposures. `max_corr` and its neighbour id
+    are stored.
+19. **Image-level defects.** Seen in EN1: the red end (~1.0-1.1 um) of some D1/D2 images is bad for
+    every source in it (median chi2_red 30-240). With unbounded targets these show up as strongly
+    negative fluxes instead of being hidden at 0. P2 adds a per-(image, tile) chi2 flag in the
+    `exposures` table, propagated to the rows.
+20. **Variability and moving objects.** An outlier flag against each source's running median at
+    collect time (asteroids appear as spikes in ~0.5% of bright-source points); rows are flagged,
+    not dropped.
+
+### 4.5 Large cutouts and full images (scientific/numerical)
+
+21. **Spatial variation of the PSF and astrometry** across images up to 3.5 deg: a low-order
+    polynomial (or per-zone-group) scale and shift fitted to the Gaia stars, with the current
+    single-parameter fit as the fallback.
+22. **Background:** one constant per tile ROI after zodi subtraction; optional plane per ROI with
+    its significance logged.
+23. **Tile-boundary dependence:** gate in P3 (shifted tilings and split sub-areas agree within
+    0.1 sigma).
+24. **Output volume:** the `exposures` table normalises per-image fields; the `info_frac` cut
+    bounds the row count; the binned product is ~2 GB for a full sweep.
+
+## 5. Resource estimate for a full sweep (~29 deg^2 at Dec ~55, ~1.7M sources)
+
+These are extrapolated from EN1 measurements; P3 measures per-image throughput on the EN1 subset to
+check them.
+
+| Item | Estimate |
+|---|---|
+| Images touching the sweep (incl. margin) | ~1,700 |
+| Download (cutouts + ePSF) | ~45 GB + ~6 GB |
+| Peak local disk, single pass (pass 2 with `keep_sweep_cache`) | < 1 GB (~50 GB) |
+| (exposure, tile) fits | ~150k |
+| CPU now / after solver fix / after rendering optimisation | ~800 h / ~70 h / ~25 h |
+| Wall clock, 8 workers (one sweep per M1 Pro) | ~3-4 h, or download-limited below ~5 MB/s |
+| Outputs | ~2 GB binned + per-exposure rows depending on `info_frac_min` |
+
+## 6. Phases and validation gates (all on the EN1 sweep subset)
+
+Test data: `sweep_subset_0p5deg2.fits` (LS DR8 north, RA 242.18-243.40, Dec 54.29-55.00,
+30,187 sources), cached SPHEREx DR1 images and PSF corrections in `work/en1_0p5deg2`.
+
+- **Owned area:** the box trimmed by 2 arcmin (RA 242.24-243.35, Dec 54.33-54.97).
+- **Margin:** the rest of the subset.
+- **Pseudo-sweeps** for the multi-sweep and boundary tests: the subset split at RA 242.80 into a
+  west and an east sub-area.
+
+| Phase | Content | Gate (EN1 sweep subset) |
+|---|---|---|
+| P0 ✅ | Sersic renderer fix + `template_total`. **Result** (2 tiles, 247 sources): bright DEV drop rate 0.63% -> 0.13% (remaining 3 have chi2_red 11-147: image defects); DEV fluxes -9% (old bias); template_total 0.985-0.999 | DEV/EXP drop rate in those tiles ≈ 0; old/new flux ratio matches the old template totals; template_total within 0.98-1.00 except sources with real light outside the stamp |
+| P1 ✅ | CHOLMOD/SuperLU solver, BVLS `neighbours_only`, fallback, residual check, exact target errors. **Result** (real 6,778-unknown tile): errors = dense inverse to 1e-15; CHOLMOD = SuperLU to 1e-14 sigma; `nonneg=all` = old trf to 7e-5 sigma; fit 19.2 s -> 0.12 s (CHOLMOD, 160x) / 0.32 s (SuperLU, 60x); old local-error approximation = exact to 1e-4. Jacobi scaling added after the full run's CHOLMOD near-singular warnings (true cond 3e11 -> 95; target fluxes unchanged to 1e-14 sigma). **Full EN1 rerun** (563 images, 4 workers): ~30 min, previously ~7 h; after SED cuts, bright-source drop rate 0.21% -> 0.009% and spike rate 0.065% -> 0 | per tile: unconstrained fluxes equal a dense reference solve to 1e-6; BVLS satisfies KKT; ≥ 50x faster than `lsq_linear`; approx/exact error ratio in [0.95, 1.05] |
+| P2 | Sweep-only `prepare` (owned/margin, release column maps, photsys rule); all owned sources reported; `info_frac`, prior mean, flags; `exposures` table; binned product; LoTSS/target code and config removed | whole subset rerun: a source's flux is identical whether 1 or all sources are reported; `info_frac_min` calibrated (kept fraction vs z mag; scatter about running median ≈ errors); spectral outlier rate in kept rows < 0.1% |
+| P3 | Streaming `run` stage with bounded cache; per-image catalogue reads; rendering speed-ups | peak disk < 1 GB; killed and resumed run gives identical output; the west and east pseudo-sweeps together report every owned source exactly once, with fluxes within 0.1 sigma of the unsplit run (also for a shifted tiling); measured s/image used to update section 5 |
+| P4 | Spatially varying PSF correction; flux-dependent stamps for bright stars; SGA/shred flags | Gaia-star flux repeatability flat across detector position; residual chi2 near bright stars reduced |
+| P5 (next upgrade) | Two-pass prior; `keep_sweep_cache` / re-stream; margin-source pass-1 table | pass-2 scatter about the running median reduced for blended sources (max_corr > 0.5) without biasing isolated sources (median pass-2/pass-1 ratio within 1%); emission features (e.g. 3.3 um PAH) preserved in the bright-galaxy examples |
+| P6 (optional) | S3/HTTP range-read backend (ePSF zones only) | bytes per image reduced; same outputs |
+
+## 7. Decisions (2026-12-18)
+
+1. Per-exposure rows are chosen by an **`info_frac` threshold** (value calibrated in P2).
+2. **`nonneg: neighbours_only`** is the default: owned sources unconstrained, margin sources >= 0.
+3. **One sweep (or sub-area of one) per run**, even though images overlapping several sweeps are
+   fetched more than once; sweeps run in parallel on cluster workers.
+4. **Two-pass prior** is part of the next upgrade (P5).
+5. **`scikit-sparse` (CHOLMOD)** is added as a dependency, as an optional extra with a SuperLU
+   fallback.
+6. The package is **survey-agnostic**: input is LS sweeps of any release, or a sub-area of one.
+   LoTSS and other target lists are not used by the package; association is downstream.
+
+Still open, to settle during implementation:
+
+- `info_frac_min` value (P2 calibration).
+- Neighbour-sweep file discovery: derive paths from the sweep naming scheme vs list them in config.
+- Whether DR10's south-only footprint needs any photsys handling beyond skipping the rule.
