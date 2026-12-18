@@ -20,7 +20,7 @@ from ..catalog.epoch import propagate
 from ..catalog.gaia import fetch_gaia, gaia_from_ls
 from ..catalog.ls_io import flag_targets, load_model_catalog
 from ..footprint.tiling import SourceIndex, TileGrid
-from ..imaging.exposure import Exposure
+from ..imaging.exposure import BadExposure, Exposure
 from ..models.render import PsfCorrection, render_template
 from ..models.seds import ls_sed_prior
 from ..phot.linear_backend import fit_linear
@@ -78,7 +78,7 @@ def plan(cfg, write=True):
 def fetch(cfg):
     cache = Cache(cfg.work, cfg.spherex_release)
     p = pd.read_parquet(cfg.work / "fetch_plan.parquet")
-    todo = p[[not cache.has(str(o)) for o in p.obs_id]]
+    todo = p[[not cache.has(str(o)) for o in p.image_id]]
     print(f"{len(todo)} to fetch, {len(p) - len(todo)} cached")
     res = fetch_all(cfg, cache, todo)
     bad = [r for r in res if str(r["status"]).startswith("error")]
@@ -97,6 +97,12 @@ def _gaia_footprint(cfg, cache, tiles, model) -> pd.DataFrame:
     rad = ch.radius_deg(cids) + tiles.radius_deg.max()
     frames = [fetch_gaia(r, d, rr, cfg.gaia_gmag_range, cache.gaia_dir) for r, d, rr in zip(ra, dec, rad)]
     return pd.concat(frames).drop_duplicates("source_id").reset_index(drop=True)
+
+
+def _load_psf_json(d: Path) -> list:
+    """Correction files of the current (image_id-keyed) schema; older obs_id-keyed ones are ignored."""
+    rows = [json.loads(f.read_text()) for f in sorted(Path(d).glob("*.json"))]
+    return [r for r in rows if "image_id" in r]
 
 
 def _psf_stars(cfg, cache) -> pd.DataFrame:
@@ -122,11 +128,11 @@ def _psf_init(cfg, stars):
 
 def _psf_one(rec: dict):
     cfg, stars, cache = _G["cfg"], _G["stars"], _G["cache"]
-    obs = str(rec["obs_id"])
+    obs = str(rec["image_id"])
     exp = Exposure.load(cache.cutout_path(obs), cache.psf_path(obs), obs, rec["mjd"], cfg.subtract_zodi, cfg.ignore_flag_bits)
     res = gaia_psf.refine(exp, stars, cfg)
     c = res.pop("corr")
-    out = {**res, "obs_id": obs, "scale": c.scale, "dx": c.dx, "dy": c.dy,
+    out = {**res, "image_id": obs, "obs_id": rec.get("obs_id"), "detector": rec.get("detector"), "scale": c.scale, "dx": c.dx, "dy": c.dy,
            "max_stars": cfg.psf_max_stars, "stamp_hs": cfg.psf_stamp_halfsize_pix}
     out["psf_status"] = "fit" if np.isfinite(out["chi2_before"]) else "too_few_stars"
     (cfg.work / "psf_corr" / f"{safe_name(obs)}.json").write_text(json.dumps(out))
@@ -137,13 +143,13 @@ def _psf_retry_one(task: dict):
     """Refit one poor exposure from the band-average correction; keep the first fit for provenance."""
     cfg, stars, cache = _G["cfg"], _G["stars"], _G["cache"]
     rec, first, ref = task["rec"], task["first"], task["ref"]
-    obs = str(rec["obs_id"])
+    obs = str(rec["image_id"])
     exp = Exposure.load(cache.cutout_path(obs), cache.psf_path(obs), obs, rec["mjd"], cfg.subtract_zodi, cfg.ignore_flag_bits)
     start = PsfCorrection(*ref)
     res = gaia_psf.refine(exp, stars, cfg, start=start, alternatives=(start,))
     c = res.pop("corr")
     chi2_ref = res.pop("chi2_alt")[0]
-    out = {**res, "obs_id": obs, "scale": c.scale, "dx": c.dx, "dy": c.dy,
+    out = {**res, "image_id": obs, "obs_id": rec.get("obs_id"), "detector": rec.get("detector"), "scale": c.scale, "dx": c.dx, "dy": c.dy,
            "max_stars": cfg.psf_max_stars, "stamp_hs": cfg.psf_stamp_halfsize_pix,
            "retried": True, "retry_reason": task["reason"],
            "first_scale": first["scale"], "first_dx": first["dx"], "first_dy": first["dy"],
@@ -157,10 +163,17 @@ def _psf_retry_one(task: dict):
     out.update(retry_scale=out["scale"], retry_dx=out["dx"], retry_dy=out["dy"], retry_chi2_after=out["chi2_after"])
     if not still_poor:
         out["psf_status"] = "retry_ok"
-    elif chi2_ref <= out["chi2_before"]:           # band average fits better than the pipeline ePSF
-        out.update(scale=start.scale, dx=start.dx, dy=start.dy, chi2_after=chi2_ref, psf_status="fallback_ref")
     else:
-        out.update(scale=1.0, dx=0.0, dy=0.0, chi2_after=out["chi2_before"], psf_status="fallback_pipeline")
+        # Still flagged: keep whichever of the refit, the band average and the pipeline ePSF fits this
+        # exposure's stars best. A refit flagged only as an outlier (e.g. a real astrometric offset)
+        # survives if it genuinely fits better; a collapsed fit loses to the band average.
+        pick = gaia_psf.choose_after_retry(out["chi2_after"], chi2_ref, out["chi2_before"])
+        if pick == "retry":
+            out["psf_status"] = "retry_best"
+        elif pick == "ref":
+            out.update(scale=start.scale, dx=start.dx, dy=start.dy, chi2_after=chi2_ref, psf_status="fallback_ref")
+        else:
+            out.update(scale=1.0, dx=0.0, dy=0.0, chi2_after=out["chi2_before"], psf_status="fallback_pipeline")
     (cfg.work / "psf_corr" / f"{safe_name(obs)}.json").write_text(json.dumps(out))
     return obs, out["psf_status"]
 
@@ -175,7 +188,7 @@ def _psf_run(cfg, stars, fn, items):
 
 def _psf_retry_pass(cfg, stars, recs, out_dir):
     """Find failed optimisations among the current corrections and refit them (see gaia_psf.poor_fit_reasons)."""
-    rows = {str(r["obs_id"]): r for r in recs}
+    rows = {str(r["image_id"]): r for r in recs}
     js = {}
     for obs in rows:
         f = out_dir / f"{safe_name(obs)}.json"
@@ -206,6 +219,27 @@ def _psf_retry_pass(cfg, stars, recs, out_dir):
               f"{status}: scale={j['scale']:.3f} dx={j['dx']:+.3f} dy={j['dy']:+.3f} chi2_after={j['chi2_after']:.3f}")
 
 
+def _psf_fill_pass(cfg, recs, out_dir):
+    """Give exposures with too few PSF stars the average correction of clean fits at similar wavelength."""
+    rows = {str(r["image_id"]) for r in recs}
+    js = {o: json.loads((out_dir / f"{safe_name(o)}.json").read_text())
+          for o in rows if (out_dir / f"{safe_name(o)}.json").exists()}
+    if not js:
+        return
+    df = pd.DataFrame.from_dict(js, orient="index")
+    ref = gaia_psf.too_few_star_corrections(df, cfg)
+    if ref.empty:
+        print("PSF fill: no exposures with too few stars")
+        return
+    for o, r in ref.iterrows():
+        j = js[o]
+        j.update(scale=float(r.ref_scale), dx=float(r.ref_dx), dy=float(r.ref_dy), ref_n=int(r.ref_n),
+                 psf_status="band_average")
+        (out_dir / f"{safe_name(o)}.json").write_text(json.dumps(j))
+    print(f"PSF fill: {len(ref)} exposure(s) with < {cfg.psf_min_stars} stars use the band-average correction "
+          f"(from {int(ref.ref_n.min())}-{int(ref.ref_n.max())} clean fits)")
+
+
 def psf(cfg, qa=False, qa_only=False, qa_n=None, force=False):
     """Per-exposure PSF corrections (brightest unsaturated Gaia stars, <= psf_max_stars), plus optional QA PNGs."""
     if cfg.psf_mode == "pipeline":
@@ -218,14 +252,16 @@ def psf(cfg, qa=False, qa_only=False, qa_n=None, force=False):
     plan_df = pd.read_parquet(cfg.work / "fetch_plan.parquet")
     out = cfg.work / "psf_corr"
     out.mkdir(exist_ok=True)
-    recs = [r for r in plan_df.to_dict("records") if cache.has(str(r["obs_id"]))]
+    recs = [r for r in plan_df.to_dict("records") if cache.has(str(r["image_id"]))]
     if not qa_only:
-        todo = [r for r in recs if force or not _psf_json_current(out / f"{safe_name(r['obs_id'])}.json", cfg)]
+        todo = [r for r in recs if force or not _psf_json_current(out / f"{safe_name(r['image_id'])}.json", cfg)]
         print(f"PSF fits: {len(todo)} to do, {len(recs) - len(todo)} up to date")
         _psf_run(cfg, stars, _psf_one, todo)
         if cfg.psf_retry:
             _psf_retry_pass(cfg, stars, recs, out)
-    rows = [json.loads(f.read_text()) for f in sorted(out.glob("*.json"))]
+        if cfg.psf_fill_too_few:
+            _psf_fill_pass(cfg, recs, out)
+    rows = _load_psf_json(out)
     if rows:
         df = pd.DataFrame(rows)
         status = np.where(np.isfinite(df.chi2_before.astype(float)), "fit", "too_few_stars")
@@ -240,8 +276,7 @@ def psf_qa(cfg, cache, stars, plan_df, n: int):
     """Before/after PNGs for n exposures spread evenly in wavelength, plus a wavelength-trend summary."""
     from ..psf.qa import make_qa_png, make_summary_png
     corr_dir = cfg.work / "psf_corr"
-    rows = [json.loads(f.read_text()) for f in sorted(corr_dir.glob("*.json"))]
-    df = pd.DataFrame(rows)
+    df = pd.DataFrame(_load_psf_json(corr_dir))
     if df.empty or "wave_um" not in df:
         print("No PSF corrections with wavelength information: run `sxforce psf --force` first.")
         return
@@ -253,10 +288,10 @@ def psf_qa(cfg, cache, stars, plan_df, n: int):
         print("No exposures with enough PSF stars for QA images.")
         return
     pick = np.unique(np.linspace(0, len(elig) - 1, min(n, len(elig))).round().astype(int))
-    mjd = dict(zip(plan_df.obs_id.astype(str), plan_df.mjd))
+    mjd = dict(zip(plan_df.image_id.astype(str), plan_df.mjd))
     for i in pick:
         r = elig.iloc[i]
-        obs = str(r.obs_id)
+        obs = str(r.image_id)
         exp = Exposure.load(cache.cutout_path(obs), cache.psf_path(obs), obs, mjd[obs], cfg.subtract_zodi, cfg.ignore_flag_bits)
         ss = gaia_psf.choose_stars(exp, stars, cfg)
         path = qa_dir / f"{safe_name(obs)}_psfqa.png"
@@ -286,18 +321,27 @@ def _components(row):
 
 def process_exposure(rec: dict) -> int:
     cfg, model, tiles, grid, sidx, cache = (_G[k] for k in ("cfg", "model", "tiles", "grid", "sidx", "cache"))
-    obs = str(rec["obs_id"])
+    obs = str(rec["image_id"])
     out = cfg.work / "meas" / f"{safe_name(obs)}.parquet"
     if out.exists():
         return 0
     if not np.isfinite(rec["mjd"]):
         raise ValueError(f"{obs}: no MJD in index (needed for proper-motion propagation)")
-    exp = Exposure.load(cache.cutout_path(obs), cache.psf_path(obs), obs, rec["mjd"], cfg.subtract_zodi, cfg.ignore_flag_bits)
+    try:
+        exp = Exposure.load(cache.cutout_path(obs), cache.psf_path(obs), obs, rec["mjd"], cfg.subtract_zodi,
+                            cfg.ignore_flag_bits, cfg.skip_bad_astrometry)
+    except BadExposure as e:
+        with open(cfg.work / "skipped_exposures.tsv", "a") as f:
+            f.write(f"{obs}\t{e}\n")
+        return 0
     cf = cfg.work / "psf_corr" / f"{safe_name(obs)}.json"
     corr, psf_mode = PsfCorrection(), "pipeline"
     if cf.exists() and cfg.psf_mode == "gaia_refined":
         j = json.loads(cf.read_text())
-        if j.get("n_stars", 0) >= cfg.psf_min_stars and j["scale"] > 0:
+        if j.get("psf_status") == "band_average":                        # too few stars: band average
+            if cfg.psf_fill_too_few and j["scale"] > 0:
+                corr, psf_mode = PsfCorrection(j["scale"], j["dx"], j["dy"]), "band_average"
+        elif j.get("n_stars", 0) >= cfg.psf_min_stars and j["scale"] > 0:
             corr, psf_mode = PsfCorrection(j["scale"], j["dx"], j["dy"]), "gaia_refined"
     h, w = exp.shape
     # model sources near this image
@@ -346,12 +390,12 @@ def process_exposure(rec: dict) -> int:
         if cfg.prior_mode == "ls_sed":
             mu, ivp = ls_sed_prior(sub.iloc[sel], float(exp.epsf.cwave[zc]), cfg.prior_floor_nsigma * noise, cfg.prior_scale)
         res = fit_linear(exp.flux, exp.ivar, tpl, (x0, x1, y0, y1), mu, ivp, tcols, cfg.nonneg, cfg.fit_background)
-        tz = zones[sel[tcols]]
         s = sub.iloc[sel[tcols]]
+        wv, bwv, wsrc = exp.wave_at(x[sel[tcols]], y[sel[tcols]], cfg.wavelength_source)
         rows.append(pd.DataFrame({
-            "src_id": s.src_id.values, "target_row": s.target_row.values, "tile": t.tile, "obs_id": obs,
+            "src_id": s.src_id.values, "target_row": s.target_row.values, "tile": t.tile, "image_id": obs, "obs_id": rec.get("obs_id"),
             "mjd": exp.mjd, "detector": rec.get("detector", np.nan),
-            "wave_um": exp.epsf.cwave[tz], "bw_um": exp.epsf.cband[tz],
+            "wave_um": wv, "bw_um": bwv, "wave_src": wsrc,
             "flux_ujy": res.flux, "err_ujy": res.err, "chi2_red": res.chi2_red, "npix": res.npix,
             "blend_frac": res.blend_frac, "max_corr": res.max_corr, "valid_frac": res.valid_frac,
             "background_ujy": res.background, "psf_mode": psf_mode, "psf_scale": corr.scale,
@@ -359,14 +403,33 @@ def process_exposure(rec: dict) -> int:
     if rows:
         (cfg.work / "meas").mkdir(exist_ok=True)
         write_measurements(pd.concat(rows, ignore_index=True)[MEAS_COLUMNS], cfg.work / "meas", safe_name(obs))
+    _mark_phot_done(cfg, obs)
     return len(rows)
 
 
-def phot(cfg):
+def _phot_done_dir(cfg):
+    return cfg.work / "meas" / ".done"
+
+
+def _mark_phot_done(cfg, obs):
+    d = _phot_done_dir(cfg)
+    d.mkdir(parents=True, exist_ok=True)
+    (d / safe_name(obs)).touch()
+
+
+def _phot_is_done(cfg, obs):
+    n = safe_name(obs)
+    return (_phot_done_dir(cfg) / n).exists() or (cfg.work / "meas" / f"{n}.parquet").exists()
+
+
+def phot(cfg, force=False):
     cache = Cache(cfg.work, cfg.spherex_release)
     plan_df = pd.read_parquet(cfg.work / "fetch_plan.parquet")
-    recs = [r for r in plan_df.to_dict("records") if cache.has(str(r["obs_id"]))]
-    print(f"photometry on {len(recs)} cached exposures")
+    recs = [r for r in plan_df.to_dict("records") if cache.has(str(r["image_id"]))]
+    ntot = len(recs)
+    if not force:                                   # resume: skip images already measured
+        recs = [r for r in recs if not _phot_is_done(cfg, str(r["image_id"]))]
+    print(f"photometry on {len(recs)} cached exposures ({ntot - len(recs)} already done)")
     if cfg.workers <= 1:
         _init_worker(cfg)
         n = sum(process_exposure(r) for r in recs)

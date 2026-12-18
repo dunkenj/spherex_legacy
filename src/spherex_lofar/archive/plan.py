@@ -86,7 +86,7 @@ def plan_fetch(exposures: pd.DataFrame, tile_ra, tile_dec, tile_rad, margin_deg,
         ra_c = (ra0 + xc / np.cos(np.deg2rad(dec_c))) % 360
         npix = (size * 3600 / PIX_ARCSEC) ** 2
         mb = FULL_FILE_MB if mode == "full" else npix * N_HDU_BYTES / 1e6
-        rows.append(dict(obs_id=ex["obs_id"], access_url=ex.get("access_url"), mode=mode,
+        rows.append(dict(image_id=ex["image_id"], obs_id=ex.get("obs_id"), access_url=ex.get("access_url"), mode=mode,
                          ra_c=ra_c, dec_c=dec_c, size_deg=size, n_tiles=int(hit.sum()), est_mb=mb,
                          mjd=ex.get("mjd"), detector=ex.get("detector")))
     return pd.DataFrame(rows)

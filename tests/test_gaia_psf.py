@@ -158,3 +158,32 @@ def test_refine_from_start_point_and_alternatives():
     c_alt, c_pipe = res["chi2_alt"]
     assert c_alt < c_pipe            # (optimiser minimises a robust cost, not the median chi2)
     assert abs(c_pipe - res["chi2_before"]) < 1e-12
+
+
+def test_choose_after_retry():
+    # collapsed fit (4.69 um case): band average wins
+    assert gaia_psf.choose_after_retry(1.90, 1.03, 1.08) == "ref"
+    # shift outlier that genuinely fits better (3.02 um case): the refit is kept
+    assert gaia_psf.choose_after_retry(3.89, 7.04, 7.30) == "retry"
+    # nothing beats the pipeline ePSF
+    assert gaia_psf.choose_after_retry(2.0, 1.5, 1.2) == "pipeline"
+    # non-finite never wins; ties prefer the simpler option
+    assert gaia_psf.choose_after_retry(np.nan, 1.5, 2.0) == "ref"
+    assert gaia_psf.choose_after_retry(1.0, 1.0, 1.0) == "pipeline"
+    assert gaia_psf.choose_after_retry(np.nan, np.nan, np.nan) == "pipeline"
+
+
+def test_too_few_star_corrections_use_clean_band_average():
+    df = _corr_table()
+    df["psf_status"] = "fit"
+    bad, few0 = df.index[-3], df.index[-1]                            # few0: _corr_table's no-fit row
+    df.loc[bad, ["scale", "dx", "dy", "psf_status"]] = [0.82, 0.0, 0.0, "fallback_ref"]    # after retry
+    # an accepted outlier refit far from the band: must not pull the average
+    df.loc["out"] = dict(wave_um=4.69, scale=2.0, dx=0.3, dy=0.3, chi2_before=7.0, chi2_after=3.9, psf_status="retry_best")
+    # too-few-star exposures in each band (status may be set or missing)
+    df.loc["few1"] = dict(wave_um=4.69, scale=1.0, dx=0.0, dy=0.0, chi2_before=np.nan, chi2_after=np.nan, psf_status="too_few_stars")
+    df.loc["few2"] = dict(wave_um=0.92, scale=1.0, dx=0.0, dy=0.0, chi2_before=np.nan, chi2_after=np.nan, psf_status=None)
+    ref = gaia_psf.too_few_star_corrections(df, Config())
+    assert set(ref.index) == {"few1", "few2", few0}                  # every row without its own fit
+    assert abs(ref.loc["few1", "ref_scale"] - 0.82) < 0.02 and ref.loc["few1", "ref_n"] == 21
+    assert abs(ref.loc["few2", "ref_scale"] - 0.75) < 0.02 and ref.loc["few2", "ref_n"] == 20

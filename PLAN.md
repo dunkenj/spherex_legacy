@@ -38,6 +38,21 @@ low-resolution 0.75-5 micron spectrum per source. Primary use: LoTSS-DR2 optical
 | phot | imaging/exposure, models/render, phot/linear_backend | work/meas/*.parquet |
 | collect | products/spectra | work/spectra.parquet |
 
+## Channel coverage (all 102 channels)
+- Spectral images are the measured product: each image gives every source one measurement at the
+  wavelength of the pixel it falls on; the 102 channels (6 detectors/bands x 17) are filled by the
+  several hundred images that cover a position, so ALL six detectors' images must be indexed and fetched.
+- `obs_id` identifies an *exposure* and is shared by its six detector images; everything is keyed by
+  `image_id` (file name) instead. `detector` comes from `energy_bandpassname` (`SPHEREx-D<n>`).
+- Archive queries request `sia_maxrec` rows and abort if the cap is hit (truncation hides channels);
+  `spherex_collection` may be a list (e.g. `spherex_dr1` plus a deep-field collection).
+- Per-source wavelength/bandwidth come from WCS-WAVE (11x11 control points, bilinear), validated against
+  the ePSF zone wavelengths (axis order auto-detected); zone CWAVE is the fallback (`wave_src` column).
+- Images with `FINAST != 0` are skipped (logged in `skipped_exposures.tsv`), as in the IRSA notebook.
+- `sxforce coverage [--plot]` reports images per detector at each stage and measured targets per nominal
+  channel (nominal grid: 17 channels per band, equal in ln lambda; the true edges are in the mosaic cube's
+  SPECTRAL_CHANNELS table).
+
 ## Verify against real data (known assumptions)
 1. SIA2/ObsCore column names in `archive/index.py` (use `sxforce index --show-columns`).
 2. FLAGS bit meanings (config `ignore_flag_bits`; currently any set bit masks the pixel).

@@ -13,8 +13,13 @@ from astropy.wcs import WCS
 from astropy.wcs.utils import proj_plane_pixel_area, proj_plane_pixel_scales
 
 from ..psf.epsf import EpsfTable, cutout_to_parent_pixels
+from .wave import WaveMap
 
 MJYSR_TO_UJY_PER_SR = 1e12
+
+
+class BadExposure(Exception):
+    """Image that should not be measured (e.g. failed fine astrometry)."""
 
 
 @dataclass
@@ -30,9 +35,12 @@ class Exposure:
     pix_arcsec: float
     cd_arcsec: np.ndarray   # 2x2, (xi, eta) arcsec per pixel (x, y)
     wcs_wave: WCS | None = None
+    wavemap: WaveMap | None = None
+    wave_ok: bool = False
 
     @classmethod
-    def load(cls, cutout_path, psf_path, obs_id, mjd, subtract_zodi=True, ignore_bits=()) -> "Exposure":
+    def load(cls, cutout_path, psf_path, obs_id, mjd, subtract_zodi=True, ignore_bits=(),
+             skip_bad_astrometry=False) -> "Exposure":
         with fits.open(cutout_path) as h:
             hdr = h["IMAGE"].header
             img = np.asarray(h["IMAGE"].data, float)
@@ -42,10 +50,14 @@ class Exposure:
             prim = h[0].header
             version = str(prim.get("VERSION", ""))
             wcs = WCS(hdr)
+            fin = prim.get("FINAST", hdr.get("FINAST"))
+            if skip_bad_astrometry and fin not in (None, 0, "0"):
+                raise BadExposure(f"FINAST={fin} (fine astrometry failed)")   # TODO(verify) keyword location
+            wave = None
             try:
-                wave = WCS(hdr, h, key="W") if "WCS-WAVE" in h else None
+                wavemap = WaveMap.from_hdu(h["WCS-WAVE"]) if "WCS-WAVE" in h else None
             except Exception:
-                wave = None
+                wavemap = None
             epsf = EpsfTable.from_hdu(h["EPSF"]) if "EPSF" in h else None
         if epsf is None:
             with fits.open(psf_path) as h:
@@ -59,9 +71,10 @@ class Exposure:
         bad = ((flags & ~ignore_mask) != 0) | ~np.isfinite(flux) | ~np.isfinite(sig2) | (sig2 <= 0)
         ivar = np.where(bad, 0.0, 1.0 / np.where(sig2 > 0, sig2, 1.0))
         flux = np.where(bad, 0.0, flux)
+        wave_ok = bool(wavemap is not None and wavemap.validate(epsf))
         cd = wcs.pixel_scale_matrix * 3600.0
         pix = float(np.mean(proj_plane_pixel_scales(wcs)) * 3600.0)
-        return cls(obs_id, mjd, version, hdr, wcs, flux, ivar, epsf, pix, cd, wave)
+        return cls(obs_id, mjd, version, hdr, wcs, flux, ivar, epsf, pix, cd, wave, wavemap, wave_ok)
 
     @property
     def shape(self):
@@ -72,6 +85,18 @@ class Exposure:
 
     def parent_pixels(self, x, y):
         return cutout_to_parent_pixels(x, y, self.header)
+
+    def wave_at(self, x, y, source="wave_table"):
+        """(wavelength, bandwidth, source-label) at 0-based cutout pixel positions.
+        'wave_table' uses WCS-WAVE interpolated per position when it validated against the zone
+        wavelengths, otherwise the nearest ePSF zone's CWAVE/CBAND."""
+        x, y = np.atleast_1d(x), np.atleast_1d(y)
+        if source == "wave_table" and self.wavemap is not None and self.wave_ok:
+            xp, yp = self.parent_pixels(x, y)
+            w, bw = self.wavemap.at(xp, yp)
+            return w, bw, np.full(len(w), "wave_table")
+        z = self.zones_for(x, y)
+        return self.epsf.cwave[z], self.epsf.cband[z], np.full(len(z), "zone")
 
     def zones_for(self, x, y):
         xp, yp = self.parent_pixels(x, y)

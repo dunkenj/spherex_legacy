@@ -35,9 +35,9 @@ class HttpBackend:
         self.s.mount("https://", requests.adapters.HTTPAdapter(max_retries=3))
 
     def fetch_one(self, row) -> dict:
-        key = str(row.obs_id)
+        key = str(row.image_id)
         if self.cache.has(key):
-            return {"obs_id": key, "status": "cached"}
+            return {"image_id": key, "status": "cached"}
         url = row.access_url
         if row.mode == "cutout":
             url = f"{url}?center={row.ra_c:.6f},{row.dec_c:.6f}d&size={row.size_deg:.5f}"
@@ -55,10 +55,10 @@ class HttpBackend:
             self.cache.record(key, "cutout", dest, "ok", dest.stat().st_size, version, row.mode,
                               row.ra_c, row.dec_c, row.size_deg)
             time.sleep(self.cfg.fetch_pause_s)
-            return {"obs_id": key, "status": "ok", "version": version}
+            return {"image_id": key, "status": "ok", "version": version}
         except Exception as e:  # keep going; failures are retried on the next `fetch`
             self.cache.record(key, "cutout", dest, f"error: {e}"[:200])
-            return {"obs_id": key, "status": f"error: {e}"}
+            return {"image_id": key, "status": f"error: {e}"}
 
 
 class S3Backend:

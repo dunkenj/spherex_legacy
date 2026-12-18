@@ -12,7 +12,7 @@ def test_parse_s_region():
 
 def _ex(ra, dec, half=1.75):
     s = f"POLYGON ICRS {ra-half} {dec-half} {ra+half} {dec-half} {ra+half} {dec+half} {ra-half} {dec+half}"
-    return dict(obs_id="a", access_url="u", s_region=s, mjd=60000.0, detector=1)
+    return dict(obs_id="a", image_id="a", access_url="u", s_region=s, mjd=60000.0, detector=1)
 
 
 def test_plan_cutout_vs_full():

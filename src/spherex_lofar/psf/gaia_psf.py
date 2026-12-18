@@ -200,6 +200,36 @@ def poor_fit_reasons(df: pd.DataFrame, cfg) -> pd.Series:
     return reasons
 
 
+def choose_after_retry(chi2_retry: float, chi2_ref: float, chi2_pipeline: float) -> str:
+    """For a refit that is still flagged poor: 'retry', 'ref' or 'pipeline', whichever has the lowest
+    median reduced chi^2 on the exposure's stars (non-finite values never win; ties prefer the
+    simpler option: pipeline, then band average, then the refit)."""
+    cands = {"pipeline": chi2_pipeline, "ref": chi2_ref, "retry": chi2_retry}
+    finite = {k: float(v) for k, v in cands.items() if v is not None and np.isfinite(v)}
+    if not finite:
+        return "pipeline"
+    return min(finite, key=lambda k: (finite[k], ["pipeline", "ref", "retry"].index(k)))
+
+
+GOOD_FIT_STATUSES = ("fit", "retry_ok")
+
+
+def too_few_star_corrections(df: pd.DataFrame, cfg, min_ref: int = 3) -> pd.DataFrame:
+    """Band-average corrections for exposures without their own fit (fewer than psf_min_stars stars).
+
+    df: one row per exposure with chi2_before, chi2_after, scale, dx, dy, wave_um and psf_status.
+    The average uses only clean fits: status in GOOD_FIT_STATUSES (missing status counts as 'fit')
+    and no poor-fit flag, so band-average fallbacks and accepted outliers do not feed it. Returns,
+    for the rows with non-finite chi2_before, columns ref_scale, ref_dx, ref_dy, ref_n."""
+    pop = df[["chi2_before", "chi2_after", "scale", "dx", "dy", "wave_um"]].astype(float)
+    fitted = np.isfinite(pop.chi2_before.to_numpy())
+    status = df["psf_status"].fillna("fit") if "psf_status" in df else pd.Series("fit", index=df.index)
+    reasons = poor_fit_reasons(pop, cfg)
+    good = fitted & status.isin(GOOD_FIT_STATUSES).to_numpy() & (reasons == "").to_numpy()
+    ref = reference_corrections(pop, good, min_ref=min_ref)
+    return ref[~fitted]
+
+
 def reference_corrections(df: pd.DataFrame, good: np.ndarray, min_ref: int = 3) -> pd.DataFrame:
     """Average correction of the good fits, per wavelength band (all good fits if a band has fewer
     than min_ref). Returns columns ref_scale (geometric mean via median of ln), ref_dx, ref_dy, ref_n."""

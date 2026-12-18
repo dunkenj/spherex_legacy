@@ -32,7 +32,10 @@ target_match_radius_arcsec: 1.0
 
 # ---- SPHEREx DR1 ------------------------------------------------------------
 spherex_release: dr1
-spherex_collection: null        # <-- REQUIRED: paste the DR1 collection name from `sxforce collections`
+spherex_collection: [spherex_dr1]   # IRSA SPHEREx intro tutorial queries `spherex_dr1`; also add the DR1 deep-field
+                                    # collection if `sxforce collections` lists one (the Spectrophotometry notebook includes deep fields)
+sia_maxrec: 200000                  # row cap per archive query; index stops if it is hit (truncated list = missing channels)
+skip_bad_astrometry: true           # skip images with FINAST != 0
 tap_url: https://irsa.ipac.caltech.edu/TAP
 min_version: "7.0"
 index_chunk_nside: 32           # ~1.8 deg chunks: one cached archive query per chunk
@@ -51,7 +54,7 @@ margin_arcsec: 60
 # ---- imaging ----------------------------------------------------------------
 subtract_zodi: true
 ignore_flag_bits: []            # conservative: any set FLAGS bit masks the pixel (tune after reading the Explanatory Supplement)
-wavelength_source: zone
+wavelength_source: wave_table   # WCS-WAVE interpolated per source (validated vs EPSF zones; falls back to zone)
 
 # ---- PSF (Gaia-refined) -----------------------------------------------------
 psf_mode: gaia_refined          # use `pipeline` to skip Gaia refinement

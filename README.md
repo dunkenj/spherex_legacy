@@ -13,6 +13,7 @@ sxforce fetch   -c my.yaml                     # resumable downloads
 sxforce psf     -c my.yaml                     # Gaia-refined PSF per exposure (brightest <= psf_max_stars unsaturated stars)
 sxforce psf     -c my.yaml --qa                # ... plus before/after PNGs in <workdir>/psf_qa (--qa-only, --qa-n 8, --force)
 sxforce phot    -c my.yaml                     # forced photometry
+sxforce coverage -c my.yaml --plot           # are all 6 detectors / 102 channels indexed, fetched and measured?
 sxforce collect -c my.yaml                     # work/spectra.parquet (long format, one row per source x exposure)
 pytest                                          # synthetic tests (no network needed)
 ```

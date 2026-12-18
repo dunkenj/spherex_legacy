@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pandas as pd
 
-MEAS_COLUMNS = ["src_id", "target_row", "tile", "obs_id", "mjd", "detector", "wave_um", "bw_um",
+MEAS_COLUMNS = ["src_id", "target_row", "tile", "image_id", "obs_id", "mjd", "detector", "wave_um", "bw_um", "wave_src",
                 "flux_ujy", "err_ujy", "chi2_red", "npix", "blend_frac", "max_corr", "valid_frac",
                 "background_ujy", "psf_mode", "psf_scale", "version"]
 
@@ -13,14 +13,24 @@ MEAS_COLUMNS = ["src_id", "target_row", "tile", "obs_id", "mjd", "detector", "wa
 def write_measurements(df: pd.DataFrame, outdir: Path, name: str):
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
-    df.to_parquet(outdir / f"{name}.parquet", index=False)
+    tmp = outdir / f".{name}.parquet.tmp"            # atomic: an interrupted write leaves no partial file
+    df.to_parquet(tmp, index=False)
+    tmp.replace(outdir / f"{name}.parquet")
 
 
 def collect(meas_dir: Path, out_path: Path) -> pd.DataFrame:
     files = sorted(Path(meas_dir).glob("*.parquet"))
     if not files:
         raise FileNotFoundError(f"No measurement files in {meas_dir}")
-    df = pd.concat([pd.read_parquet(f) for f in files], ignore_index=True)
+    frames = [pd.read_parquet(f) for f in files]
+    stale = [f.name for f, d in zip(files, frames) if "image_id" not in d]
+    if stale:
+        print(f"WARNING: ignoring {len(stale)} measurement file(s) from the old obs_id-keyed schema "
+              f"(e.g. {stale[0]}); rerun `sxforce phot` for those exposures")
+    frames = [d for d in frames if "image_id" in d]
+    if not frames:
+        raise FileNotFoundError("No measurement files with the current schema; run `sxforce phot`")
+    df = pd.concat(frames, ignore_index=True)
     df = df.sort_values(["src_id", "wave_um"]).reset_index(drop=True)
     df.to_parquet(out_path, index=False)
     return df

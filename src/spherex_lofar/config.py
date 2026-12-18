@@ -20,7 +20,9 @@ class Config:
     target_match_radius_arcsec: float = 1.0
     # archive
     spherex_release: str = "dr1"
-    spherex_collection: str | None = None
+    spherex_collection: str | list | None = None   # one name or a list, e.g. [spherex_dr1, <deep collection>]
+    sia_maxrec: int = 200000          # SIA row cap requested per archive query (server default may truncate!)
+    skip_bad_astrometry: bool = True  # skip images with FINAST != 0 (as the IRSA Spectrophotometry notebook does)
     tap_url: str = "https://irsa.ipac.caltech.edu/TAP"
     min_version: str = "7.0"
     index_chunk_nside: int = 32
@@ -36,7 +38,7 @@ class Config:
     # imaging
     subtract_zodi: bool = True
     ignore_flag_bits: list[int] = field(default_factory=list)
-    wavelength_source: str = "zone"
+    wavelength_source: str = "wave_table"   # wave_table (WCS-WAVE, validated vs zones) | zone (EPSF CWAVE)
     # PSF
     psf_mode: str = "gaia_refined"
     gaia_source: str = "archive"
@@ -48,12 +50,13 @@ class Config:
     psf_stamp_halfsize_pix: int = 5   # star stamp half-size used for the PSF fit
     psf_qa_n: int = 6                 # number of exposures (spread in wavelength) in QA images
     # poor-fit retry: a failed optimisation is refitted from the average correction of the other
-    # exposures in its wavelength band; if still poor, the better of that average and the pipeline ePSF is used
+    # exposures in its wavelength band; if still poor, the lowest-chi2 of the refit, that average and the pipeline ePSF is used
     psf_retry: bool = True
     psf_retry_chi2_tol: float = 0.05  # poor if chi2_after > (1 + tol) * chi2_before
     psf_retry_nsigma: float = 8.0     # poor if |ln scale - band median| > nsigma * robust sigma ...
     psf_retry_min_dlnscale: float = 0.1  # ... and > this (floor; ~10% in scale)
     psf_retry_max_shift_pix: float = 0.25  # poor if centroid shift exceeds this
+    psf_fill_too_few: bool = True      # exposures with < psf_min_stars stars get the band-average correction
     # photometry
     stamp_halfsize_pix: int = 7
     point_like_r_arcsec: float = 1.0

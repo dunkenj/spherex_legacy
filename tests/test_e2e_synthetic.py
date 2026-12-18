@@ -49,9 +49,16 @@ def test_process_exposure_recovers_fluxes(tmp_path, gauss_psf):
     n = 441
     epsf = fits.BinTableHDU.from_columns([
         fits.Column("XCENTER", "D", array=zx.ravel()), fits.Column("YCENTER", "D", array=zy.ravel()),
-        fits.Column("CWAVE", "D", array=np.full(n, 2.5)), fits.Column("CBAND", "D", array=np.full(n, 0.03)),
+        fits.Column("CWAVE", "D", array=1.1 + 0.0004 * (zy.ravel() + 1)), fits.Column("CBAND", "D", array=np.full(n, 0.03)),
         fits.Column("EPSF", "1089D", dim="(33,33)", array=np.tile(psf.ravel(), (n, 1)))], name="EPSF")
     epsf.header["OVSMPX"] = 5
+    cp = np.linspace(1, NPIX, 11)
+    vals = np.zeros((11, 11, 2))
+    vals[..., 0] = (1.1 + 0.0004 * cp)[:, None]          # VALUES[iy, ix, 0]: depends on y only
+    vals[..., 1] = 0.03
+    wavehdu = fits.BinTableHDU.from_columns([
+        fits.Column("X", "11D", array=cp[None]), fits.Column("Y", "11D", array=cp[None]),
+        fits.Column("VALUES", "242D", dim="(2,11,11)", array=vals.reshape(1, -1))], name="WCS-WAVE")
     hdr = w.to_header()
     hdr["CRPIX1A"], hdr["CRPIX2A"] = 1.0, 1.0
     prim = fits.PrimaryHDU()
@@ -59,11 +66,11 @@ def test_process_exposure_recovers_fluxes(tmp_path, gauss_psf):
     hl = fits.HDUList([prim, fits.ImageHDU(img_mjy.astype("f4"), hdr, name="IMAGE"),
                        fits.ImageHDU(np.zeros(img.shape, "i4"), name="FLAGS"),
                        fits.ImageHDU(var.astype("f4"), name="VARIANCE"),
-                       fits.ImageHDU(zodi.astype("f4"), name="ZODI"), epsf])
+                       fits.ImageHDU(zodi.astype("f4"), name="ZODI"), epsf, wavehdu])
     cfg = Config(workdir=str(tmp_path), tile_nside=512, workers=1, prior_mode="none", psf_mode="pipeline")
     cache = Cache(cfg.work, cfg.spherex_release)
-    hl.writeto(cache.cutout_path("exp1"), overwrite=True)
-    cache.record("exp1", "cutout", cache.cutout_path("exp1"))
+    hl.writeto(cache.cutout_path("exp1_D4"), overwrite=True)
+    cache.record("exp1_D4", "cutout", cache.cutout_path("exp1_D4"))
 
     rows = []
     for k, (src, (ra, dec, f)) in enumerate(true.items()):
@@ -84,14 +91,26 @@ def test_process_exposure_recovers_fluxes(tmp_path, gauss_psf):
     tiles.to_parquet(cfg.work / "tiles.parquet")
 
     stages._init_worker(cfg)
-    npairs = stages.process_exposure({"obs_id": "exp1", "mjd": 60800.0, "detector": 4})
+    npairs = stages.process_exposure({"image_id": "exp1_D4", "obs_id": "exp1", "mjd": 60800.0, "detector": 4})
     assert npairs >= 1
-    meas = pd.read_parquet(cfg.work / "meas" / "exp1.parquet")
+    meas = pd.read_parquet(cfg.work / "meas" / "exp1_D4.parquet")
     assert set(meas.src_id) == {"t1", "t2", "t3"}
     for _, r in meas.iterrows():
         f = true[r.src_id][2]
         assert abs(r.flux_ujy - f) < 4 * r.err_ujy + 0.02 * f, (r.src_id, r.flux_ujy, f, r.err_ujy)
-        assert r.wave_um == 2.5 and r.version == "7.0.5"
+        assert r.version == "7.0.5" and r.image_id == "exp1_D4" and r.obs_id == "exp1" and r.detector == 4
+        assert r.wave_src == "wave_table"
+        ra, dec, _ = true[r.src_id]
+        _, yy = w.all_world2pix(ra, dec, 0)
+        assert abs(r.wave_um - (1.1 + 0.0004 * (yy + 1))) < 1e-6 and abs(r.bw_um - 0.03) < 1e-9
     # t1 has a close neighbour -> more blended / larger error than the isolated t3 at lower flux
     assert meas.set_index("src_id").loc["t1", "blend_frac"] > meas.set_index("src_id").loc["t3", "blend_frac"]
-    out = stages.collect_stage  # noqa: smoke import
+
+    # the same exposure with the wave table disabled falls back to the (coarser) zone wavelength
+    cfg2 = Config(**{**cfg.__dict__, "wavelength_source": "zone"})
+    cfg2.workdir = cfg.workdir
+    (cfg.work / "meas" / "exp1_D4.parquet").unlink()
+    stages._init_worker(cfg2)
+    stages.process_exposure({"image_id": "exp1_D4", "obs_id": "exp1", "mjd": 60800.0, "detector": 4})
+    m2 = pd.read_parquet(cfg.work / "meas" / "exp1_D4.parquet")
+    assert set(m2.wave_src) == {"zone"}
