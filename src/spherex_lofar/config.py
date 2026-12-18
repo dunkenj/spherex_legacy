@@ -60,7 +60,8 @@ class Config:
     # photometry
     stamp_halfsize_pix: int = 7
     point_like_r_arcsec: float = 1.0
-    nonneg: bool = True
+    nonneg: bool | str = "neighbours_only"   # all | neighbours_only (targets unbounded) | none; true=all
+    solver: str = "auto"                     # auto (CHOLMOD if scikit-sparse, else SuperLU) | cholmod | superlu
     fit_background: bool = True
     prior_mode: str = "ls_sed"
     prior_scale: float = 5.0

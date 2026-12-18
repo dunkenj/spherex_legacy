@@ -1,21 +1,125 @@
-"""Primary backend: sparse linear (regularised, non-negative) forced photometry per exposure x tile.
+"""Primary backend: sparse linear (regularised, optionally bounded) forced photometry per exposure x tile.
 
 With positions and shapes fixed the model is  d = A x + b*1 + noise,  A = PSF-convolved unit-flux
 templates. We minimise
-    sum_pix ivar*(d - A x - b)^2  +  sum_src prior_ivar*(x - mu)^2     subject to x >= 0
-with scipy's sparse bounded least squares (lsq_linear, LSMR). Uncertainties for the *targets* come
-from the local normal matrix (target + templates sharing pixels with it), i.e. marginalising over
-direct neighbours; second-order neighbours are ignored (documented approximation).
+    sum_pix ivar*(d - A x - b)^2  +  sum_src prior_ivar*(x - mu)^2     subject to x_j >= 0, j in B
+where the bounded set B is all sources (nonneg="all"), the non-target neighbours only
+(nonneg="neighbours_only", the default: reported sources stay unbiased) or empty ("none").
+
+Solver: the normal equations N x = r (N = A^T W A + P, sparse, symmetric positive definite once every
+source has a prior or pixels) are factorised directly: CHOLMOD (scikit-sparse) if available, else
+SuperLU. Bounds use block principal pivoting (Portugal, Judice & Vicente 1994) on the free set, with
+a KKT check at exit; if that fails, scipy's lsq_linear (trf/LSMR) is the fallback.
+Uncertainties for the *targets* are the exact marginal errors sqrt(diag(N^-1)) of the full
+(unbounded) normal matrix, i.e. marginalised over all modelled sources.
 """
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 
 import numpy as np
 import scipy.sparse as sp
 from scipy.optimize import lsq_linear
+from scipy.sparse.linalg import splu
 
 from ..models.render import Template
+
+try:                                                # optional: pip/conda install scikit-sparse
+    from sksparse.cholmod import CholmodError, CholmodWarning, cho_factor as _cho_factor
+    HAVE_CHOLMOD = True
+except Exception:                                   # pragma: no cover - depends on the environment
+    HAVE_CHOLMOD = False
+
+NONNEG_MODES = ("all", "neighbours_only", "none")
+
+
+def nonneg_mode(v) -> str:
+    """Normalise the config value: True -> 'all', False -> 'none'."""
+    if v is True:
+        return "all"
+    if v is False or v is None:
+        return "none"
+    if v in NONNEG_MODES:
+        return v
+    raise ValueError(f"nonneg must be one of {NONNEG_MODES} (or true/false), got {v!r}")
+
+
+def factorize(N, solver: str = "auto"):
+    """Return (solve, name) for the SPD sparse matrix N (CSC).
+
+    N is factorised after symmetric Jacobi scaling, D N D with D = diag(N)^-1/2. The unknowns span
+    orders of magnitude (a background term summed over ~1e4 pixels; sources with a few edge pixels
+    and broad priors): on a real EN1 tile this lowers the condition number from ~3e11 to ~1e2.
+    `solve` takes a vector or an (n, k) array of right-hand sides.
+    """
+    dscale = 1.0 / np.sqrt(N.diagonal())
+    Dm = sp.diags(dscale)
+    Ns = (Dm @ N @ Dm).tocsc()
+
+    def wrap(inner):
+        def solve(b):
+            b = np.asarray(b, float)
+            ds = dscale if b.ndim == 1 else dscale[:, None]
+            return ds * inner(ds * b)
+        return solve
+
+    if solver in ("auto", "cholmod") and HAVE_CHOLMOD:
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", CholmodWarning)
+                f = _cho_factor(Ns)
+                if f.rcond < 1e-12:                    # still near-singular after scaling
+                    raise CholmodWarning(f"rcond={f.rcond:.2g}")
+            return wrap(f.solve), "cholmod"
+        except (CholmodError, CholmodWarning):
+            if solver == "cholmod":
+                raise
+    elif solver == "cholmod":
+        raise ImportError("solver='cholmod' requested but scikit-sparse is not installed")
+    lu = splu(Ns, permc_spec="MMD_AT_PLUS_A")
+    return wrap(lu.solve), "superlu"
+
+
+def solve_bounded(N, r, bounded, solver="auto", max_iter=100, full_solve=None):
+    """min 1/2 x'Nx - r'x  s.t. x[bounded] >= 0, by block principal pivoting.
+
+    Returns (x, n_factorisations, converged, solver_name). Free variables are solved exactly on the
+    current free set; a bounded variable leaves the free set when negative, and a variable at zero
+    re-enters when its gradient (N x - r) is negative (KKT violated). `full_solve` (a solver for the
+    whole N, if already factorised) is reused for the first, all-free iteration.
+    """
+    n = len(r)
+    free = np.ones(n, bool)
+    scale_r = max(np.abs(r).max(), 1e-300)
+    best, p_left, name = n + 1, 3, None
+    x = np.zeros(n)
+    for it in range(1, max_iter + 1):
+        idx = np.flatnonzero(free)
+        x = np.zeros(n)
+        if it == 1 and full_solve is not None:
+            x = full_solve(r)
+        else:
+            solve, name = factorize(N[idx][:, idx].tocsc(), solver)
+            x[idx] = solve(r[idx])
+        y = N @ x - r                                    # gradient
+        tol_x = 1e-12 * max(np.abs(x).max(), 1.0)
+        v1 = bounded & free & (x < -tol_x)               # bounded and negative -> clamp
+        v2 = ~free & (y < -1e-10 * scale_r)              # clamped but wants to increase -> release
+        ninf = int(v1.sum() + v2.sum())
+        if ninf == 0:
+            x[~free] = 0.0
+            return x, it, True, name
+        if ninf < best:                                  # full exchange while infeasibility drops
+            best, p_left = ninf, 3
+            free[v1], free[v2] = False, True
+        elif p_left > 0:
+            p_left -= 1
+            free[v1], free[v2] = False, True
+        else:                                            # Murty backup: single exchange, largest index
+            j = int(np.flatnonzero(v1 | v2).max())
+            free[j] = not free[j]
+    return x, max_iter, False, name
 
 
 @dataclass
@@ -28,10 +132,12 @@ class FitResult:
     max_corr: np.ndarray
     valid_frac: np.ndarray
     background: float
+    solver: str = ""          # cholmod | superlu | trf_fallback (| none if nothing to fit)
+    n_bound: int = 0          # bounded variables held at zero
 
 
 def fit_linear(data, ivar, templates: list, roi, prior_mu=None, prior_ivar=None, targets=None,
-               nonneg=True, fit_background=True) -> FitResult:
+               nonneg="neighbours_only", fit_background=True, solver="auto") -> FitResult:
     """data/ivar: 2D arrays (uJy/pix, 1/uJy^2). roi = (x0, x1, y0, y1) half-open pixel box to fit.
     templates: list of Template (None allowed for sources off the image). targets: indices to report
     (default all)."""
@@ -59,7 +165,7 @@ def fit_linear(data, ivar, templates: list, roi, prior_mu=None, prior_ivar=None,
         vals.append(sub.ravel())
     nan = np.full(len(targets), np.nan)
     if not rows:
-        return FitResult(nan, nan, nan, np.zeros(len(targets), int), nan, nan, nan, np.nan)
+        return FitResult(nan, nan, nan, np.zeros(len(targets), int), nan, nan, nan, np.nan, "none")
     A = sp.csr_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(W * H, nsrc))
     d = data[y0:y1, x0:x1].ravel()
     iv = ivar[y0:y1, x0:x1].ravel()
@@ -71,29 +177,66 @@ def fit_linear(data, ivar, templates: list, roi, prior_mu=None, prior_ivar=None,
     if fit_background:
         Aw = sp.hstack([Aw, sp.csr_matrix(sw[:, None])], format="csr")
     dw = sw * d
-    # prior rows
+    # normal equations  N x = r
+    prior_full = np.zeros(ncol)
+    mu_full = np.zeros(ncol)
     if prior_ivar is not None:
-        pj = np.flatnonzero(prior_ivar > 0)
-        P = sp.csr_matrix((np.sqrt(prior_ivar[pj]), (np.arange(len(pj)), pj)), shape=(len(pj), ncol))
-        Aaug = sp.vstack([Aw, P], format="csr")
-        daug = np.concatenate([dw, np.sqrt(prior_ivar[pj]) * prior_mu[pj]])
+        prior_full[:nsrc] = prior_ivar
+        mu_full[:nsrc] = prior_mu
+    N = (Aw.T @ Aw + sp.diags(prior_full)).tocsc()
+    r = Aw.T @ dw + prior_full * mu_full
+    dead = np.flatnonzero(N.diagonal() <= 0)             # no pixels and no prior: pin at 0
+    if len(dead):
+        N = (N + sp.csc_matrix((np.ones(len(dead)), (dead, dead)), shape=N.shape)).tocsc()
+        r[dead] = 0.0
+
+    mode = nonneg_mode(nonneg)
+    bounded = np.zeros(ncol, bool)
+    if mode == "all":
+        bounded[:nsrc] = True
+    elif mode == "neighbours_only":
+        bounded[:nsrc] = True
+        bounded[targets] = False
+
+    solve_full, name = factorize(N, solver)               # full (unbounded) factor: errors + first solve
+    if bounded.any():
+        x, nfac, ok_kkt, name_b = solve_bounded(N, r, bounded, solver, full_solve=solve_full)
+        name = name_b or name
     else:
-        Aaug, daug = Aw, dw
-    lb = np.full(ncol, -np.inf)
-    if nonneg:
-        lb[:nsrc] = 0.0
-    sol = lsq_linear(Aaug, daug, bounds=(lb, np.full(ncol, np.inf)), method="trf", lsq_solver="lsmr",
-                     tol=1e-8, max_iter=500)
-    x = sol.x
+        x, ok_kkt = solve_full(r), True
+    # sanity: KKT residual on the free set
+    free = ~(bounded & (x <= 0))
+    g = N @ x - r
+    if ok_kkt and np.abs(g[free]).max() > 1e-6 * max(np.abs(r).max(), 1e-300):
+        ok_kkt = False
+    if not ok_kkt:                                        # fallback: iterative bounded least squares
+        lb = np.where(bounded, 0.0, -np.inf)
+        if prior_ivar is not None:
+            pj = np.flatnonzero(prior_ivar > 0)
+            P = sp.csr_matrix((np.sqrt(prior_ivar[pj]), (np.arange(len(pj)), pj)), shape=(len(pj), ncol))
+            Aaug = sp.vstack([Aw, P], format="csr")
+            daug = np.concatenate([dw, np.sqrt(prior_ivar[pj]) * prior_mu[pj]])
+        else:
+            Aaug, daug = Aw, dw
+        x = lsq_linear(Aaug, daug, bounds=(lb, np.full(ncol, np.inf)), method="trf", lsq_solver="lsmr",
+                       tol=1e-10, max_iter=2000).x
+        name = "trf_fallback"
+    x = np.where(bounded & (x < 0), 0.0, x)
     flux = x[:nsrc]
     bg = x[nsrc] if fit_background else 0.0
+    n_bound = int((bounded & (x <= 0)).sum())
+
+    # exact marginal variances of the targets (unbounded Hessian)
+    var_t = np.empty(len(targets))
+    for c0 in range(0, len(targets), 256):              # chunk the right-hand sides
+        tc = targets[c0:c0 + 256]
+        E = np.zeros((ncol, len(tc)))
+        E[tc, np.arange(len(tc))] = 1.0
+        var_t[c0:c0 + len(tc)] = solve_full(E)[tc, np.arange(len(tc))]
 
     # diagnostics per target
     model = A @ flux + bg
     resid_w = (d - model) * sw
-    N = (Aw.T @ Aw).tocsr()
-    if prior_ivar is not None:
-        N = N + sp.diags(np.concatenate([prior_ivar, np.zeros(ncol - nsrc)]))
     N = N.tocsr()
     Acsc = A.tocsc()
     err = np.full(len(targets), np.nan)
@@ -116,12 +259,8 @@ def fit_linear(data, ivar, templates: list, roi, prior_mu=None, prior_ivar=None,
         nb = N.indices[N.indptr[i]:N.indptr[i + 1]]
         nb = np.union1d(nb, [i])
         Nloc = N[nb][:, nb].toarray()
-        try:
-            cov = np.linalg.inv(Nloc)
-        except np.linalg.LinAlgError:
-            cov = np.linalg.pinv(Nloc)
         ii = int(np.flatnonzero(nb == i)[0])
-        err[k] = np.sqrt(max(cov[ii, ii], 0.0))
+        err[k] = np.sqrt(max(var_t[k], 0.0))
         dg = np.sqrt(np.clip(np.diag(Nloc), 1e-300, None))
         C = np.abs(Nloc / np.outer(dg, dg))
         C[ii, ii] = 0
@@ -129,4 +268,4 @@ def fit_linear(data, ivar, templates: list, roi, prior_mu=None, prior_ivar=None,
         m_other = model[r_i] - bg - a_i * flux[i]
         denom = (a_i * (m_other + a_i * flux[i])).sum()
         blend[k] = np.clip((a_i * m_other).sum() / denom, 0, 1) if denom > 0 else np.nan
-    return FitResult(flux[targets], err, chi, npix, blend, mcorr, vfrac, float(bg))
+    return FitResult(flux[targets], err, chi, npix, blend, mcorr, vfrac, float(bg), name, n_bound)

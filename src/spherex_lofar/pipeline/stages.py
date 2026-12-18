@@ -389,7 +389,8 @@ def process_exposure(rec: dict) -> int:
         mu = ivp = None
         if cfg.prior_mode == "ls_sed":
             mu, ivp = ls_sed_prior(sub.iloc[sel], float(exp.epsf.cwave[zc]), cfg.prior_floor_nsigma * noise, cfg.prior_scale)
-        res = fit_linear(exp.flux, exp.ivar, tpl, (x0, x1, y0, y1), mu, ivp, tcols, cfg.nonneg, cfg.fit_background)
+        res = fit_linear(exp.flux, exp.ivar, tpl, (x0, x1, y0, y1), mu, ivp, tcols, cfg.nonneg, cfg.fit_background,
+                         solver=cfg.solver)
         s = sub.iloc[sel[tcols]]
         wv, bwv, wsrc = exp.wave_at(x[sel[tcols]], y[sel[tcols]], cfg.wavelength_source)
         rows.append(pd.DataFrame({
@@ -400,6 +401,7 @@ def process_exposure(rec: dict) -> int:
             "blend_frac": res.blend_frac, "max_corr": res.max_corr, "valid_frac": res.valid_frac,
             "background_ujy": res.background, "psf_mode": psf_mode, "psf_scale": corr.scale,
             "template_total": [tpl[j].total if tpl[j] is not None else np.nan for j in tcols],
+            "solver": res.solver, "n_bound": res.n_bound,
             "version": exp.version}))
     if rows:
         (cfg.work / "meas").mkdir(exist_ok=True)

@@ -14,6 +14,7 @@ dependencies = [
 
 [project.optional-dependencies]
 s3 = ["fsspec", "s3fs"]
+cholmod = ["scikit-sparse>=0.5"]   # CHOLMOD sparse Cholesky for the photometry solver (SuperLU fallback otherwise)
 tractor = ["tractor"]          # optional reference backend (not required)
 psf = ["photutils"]            # optional empirical ePSF building
 dev = ["pytest"]

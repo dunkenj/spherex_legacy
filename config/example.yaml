@@ -54,7 +54,8 @@ psf_qa_n: 6                   # exposures (spread in wavelength) shown by `sxfor
 # --- photometry (linear solver) ---------------------------------------------
 stamp_halfsize_pix: 7
 point_like_r_arcsec: 1.0      # LS sources with r_eff below this are treated as PSF
-nonneg: true
+nonneg: neighbours_only         # all | neighbours_only (reported sources unbounded, neighbours >= 0) | none
+solver: auto                    # auto: CHOLMOD (scikit-sparse) if installed, else SuperLU
 fit_background: true          # constant background per exposure per tile
 prior_mode: ls_sed            # ls_sed | none
 prior_scale: 5.0              # sigma = max(scale*|mu|, floor)
