@@ -399,6 +399,7 @@ def process_exposure(rec: dict) -> int:
             "flux_ujy": res.flux, "err_ujy": res.err, "chi2_red": res.chi2_red, "npix": res.npix,
             "blend_frac": res.blend_frac, "max_corr": res.max_corr, "valid_frac": res.valid_frac,
             "background_ujy": res.background, "psf_mode": psf_mode, "psf_scale": corr.scale,
+            "template_total": [tpl[j].total if tpl[j] is not None else np.nan for j in tcols],
             "version": exp.version}))
     if rows:
         (cfg.work / "meas").mkdir(exist_ok=True)

@@ -7,7 +7,9 @@ import pandas as pd
 
 MEAS_COLUMNS = ["src_id", "target_row", "tile", "image_id", "obs_id", "mjd", "detector", "wave_um", "bw_um", "wave_src",
                 "flux_ujy", "err_ujy", "chi2_red", "npix", "blend_frac", "max_corr", "valid_frac",
-                "background_ujy", "psf_mode", "psf_scale", "version"]
+                "background_ujy", "psf_mode", "psf_scale", "template_total", "version"]
+# template_total: sum of the target's unit-flux template over its stamp (fraction of the source's
+# light on the stamp, ~1 for compact sources; < 1 only for light genuinely outside the stamp).
 
 
 def write_measurements(df: pd.DataFrame, outdir: Path, name: str):
