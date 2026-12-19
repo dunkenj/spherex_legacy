@@ -2,17 +2,20 @@
 
 Release differences handled here (VERIFY against the data model of the files you use):
   DR8 : types PSF/REX/EXP/DEV/COMP(/DUP); shapes in shapeexp_* and shapedev_*; fracdev for COMP.
-  DR9+: types PSF/REX/EXP/DEV/SER(/DUP); shape_r/e1/e2 and sersic.
-Gaia-matched sources (ref_cat 'G2' in DR8, 'GE' in DR9, 'G3' in DR10) carry pmra/pmdec/ref_epoch.
+  DR9+: types PSF/REX/EXP/DEV/SER(/DUP); shape_r/e1/e2 and sersic (DR9, DR10, DR11).
+Gaia-matched sources (ref_cat 'G2' = Gaia DR2, 'GE' = EDR3, 'G3' = DR3; DR9, DR10 and DR11 use
+them in that order) carry pmra/pmdec/ref_epoch.
 """
 
 from __future__ import annotations
 
 import glob
+import warnings
 
 import numpy as np
 import pandas as pd
 from astropy.table import Table, vstack
+from astropy.units import UnitsWarning
 
 from .schema import FLUX_COLUMNS, LS_REF_EPOCH, NORTH_DEC_MIN
 
@@ -49,7 +52,9 @@ def read_tables(patterns) -> Table:
         raise FileNotFoundError(f"No catalogue files match {patterns}")
     tabs = []
     for f in files:
-        t = Table.read(f)
+        with warnings.catch_warnings():  # Tractor files use non-FITS units (nanomaggies, ...)
+            warnings.simplefilter("ignore", UnitsWarning)
+            t = Table.read(f)
         t.rename_columns(t.colnames, [c.lower() for c in t.colnames])
         keep = [c for c in NEEDED_COMMON + OPTIONAL if c in t.colnames]
         tabs.append(t[keep])
@@ -179,14 +184,30 @@ def in_box(ra, dec, box) -> np.ndarray:
 
 
 def build_model(
-    model_catalog, release: str, owned_box=None, margin_catalogs=(), photsys="none"
+    model_catalog,
+    release: str,
+    owned_box=None,
+    margin_catalogs=(),
+    photsys="none",
+    file_regions: dict | None = None,
 ) -> pd.DataFrame:
     """The modelled catalogue: sources of `model_catalog` are owned (measured and reported) if
     inside owned_box (all of them if None); everything else, plus `margin_catalogs`, is modelled
     only.
     Duplicate src_id (a margin file overlapping the main one) keeps the owned copy.
+    `file_regions` (file -> north | south) mixing both regions: each file keeps only the sources
+    of its own region (north and south files overlap near the boundary).
     """
-    own = load_model_catalog(model_catalog, release)
+    if file_regions and len(set(file_regions.values())) > 1:
+        parts = []
+        for reg in sorted(set(file_regions.values())):
+            sub = load_model_catalog(
+                [f for f in model_catalog if file_regions.get(f) == reg], release
+            )
+            parts.append(sub[photsys_mask(sub.ra, sub.dec, reg)])
+        own = pd.concat(parts, ignore_index=True)
+    else:
+        own = load_model_catalog(model_catalog, release)
     own["owned"] = in_box(own.ra, own.dec, owned_box) if owned_box is not None else True
     parts = [own]
     if margin_catalogs:

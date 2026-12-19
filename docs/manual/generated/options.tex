@@ -14,10 +14,27 @@
 \toprule Option & Default & Description \\ \midrule \endhead
 \bottomrule \endfoot
 \texttt{model\_\allowbreak{}catalog} & \texttt{[]} & Legacy Surveys sweep / Tractor files (glob patterns). Every source in them, inside owned\_box if given, is measured ("owned"). \\
-\texttt{ls\_\allowbreak{}release} & \texttt{dr8} & Legacy Surveys release of the input files: dr8 | dr9 | dr10 (see catalog/ls\_io.py). \\
+\texttt{ls\_\allowbreak{}release} & \texttt{dr8} & Legacy Surveys release of the input files: dr8 | dr9 | dr10 | dr11 (see catalog/ls\_io.py). \\
 \texttt{owned\_\allowbreak{}box} & \texttt{null} & [ra\_min, ra\_max, dec\_min, dec\_max] in deg: only sources inside are owned; the others are modelled but not reported. None = the whole model\_catalog. \\
 \texttt{margin\_\allowbreak{}catalogs} & \texttt{[]} & Neighbouring sweep files: their sources near the edge are modelled, never reported. \\
 \texttt{photsys} & \texttt{none} & none | north | south: keep a single LS photometric system (DR8/DR9 overlap region). \\
+\end{xltabular}
+
+\needspace{8\baselineskip}
+\subsection{Legacy Surveys input files (sxforce ls-files; used when model\_catalog is empty)}
+\begin{xltabular}{\linewidth}{@{}>{\raggedright\arraybackslash}p{0.30\linewidth}>{\raggedright\arraybackslash}p{0.17\linewidth}Y@{}}
+\toprule Option & Default & Description \\ \midrule \endhead
+\bottomrule \endfoot
+\texttt{ls\_\allowbreak{}targets} & \texttt{null} & Targets: a table (CSV, FITS, Parquet, ...) of RA/Dec in deg, optional radius\_arcsec column; the LS bricks or sweeps covering them are found (and downloaded) for \texttt{prepare}. \\
+\texttt{ls\_\allowbreak{}cone} & \texttt{null} & Or one cone [ra, dec, radius\_deg]. With neither, owned\_box is the target area. \\
+\texttt{ls\_\allowbreak{}target\_\allowbreak{}radius\_\allowbreak{}arcsec} & \texttt{0.0} & Radius (arcsec) of targets without a radius column. \\
+\texttt{ls\_\allowbreak{}owned} & \texttt{tiles} & tiles: measure every source in the fit tiles touched by a target (same cost) | targets: only sources within a target's radius. \\
+\texttt{ls\_\allowbreak{}files} & \texttt{auto} & bricks (Tractor catalogues) | sweeps | auto (fewer bytes to download). \\
+\texttt{ls\_\allowbreak{}region} & \texttt{auto} & north | south | auto (by position; both near the boundary). DR10 has south only. \\
+\texttt{ls\_\allowbreak{}root} & \texttt{https:/\allowbreak{}/\allowbreak{}portal.\allowbreak{}nersc.\allowbreak{}gov/\allowbreak{}cfs/\allowbreak{}cosmo/\allowbreak{}data/\allowbreak{}legacysurvey} & The legacysurvey tree: the NERSC portal URL, or a local copy (read in place). \\
+\texttt{ls\_\allowbreak{}download\_\allowbreak{}dir} & \texttt{null} & Download folder (same layout as ls\_root). None = \textless{}workdir\textgreater{}/legacysurvey. \\
+\texttt{ls\_\allowbreak{}download} & \texttt{false} & Download missing files in \texttt{prepare} (otherwise run \texttt{sxforce ls-files -{}-download} first). \\
+\texttt{ls\_\allowbreak{}sweep\_\allowbreak{}version} & \texttt{null} & Sweep directory version; None = 8.0, 9.0, 10.1 or 11.0 for DR8-DR11. \\
 \end{xltabular}
 
 \needspace{8\baselineskip}

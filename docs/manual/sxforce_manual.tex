@@ -95,8 +95,10 @@ every neighbour in the catalogue.
 
 Inputs:
 \begin{itemize}
-\item one LS sweep or Tractor catalogue (DR8, DR9 or DR10), or a sub-area of one, plus optional
-  neighbouring sweeps for the sources near its edges;
+\item one LS sweep or Tractor catalogue (DR8, DR9, DR10 or DR11), or a sub-area of one, plus
+  optional neighbouring sweeps for the sources near its edges; or a set of targets, for which
+  \code{sxforce ls-files} finds and downloads the covering Tractor bricks or sweeps
+  (Section~\ref{sec:lsfiles});
 \item SPHEREx Level-2 spectral images and their PSF (ePSF) tables, fetched from IRSA by the code;
 \item Gaia DR3 stars, queried from IRSA, for PSF refinement and bright-star flags; and the 2MASS
   Extended Source Catalog (or a local galaxy atlas) for large-galaxy flags.
@@ -189,6 +191,18 @@ workers: 8
 To measure only part of a sweep, set \opt{owned\_box: [ra\_min, ra\_max, dec\_min, dec\_max]}.
 The rest of the sweep then acts as the margin. Unknown keys are rejected, so a misspelt option
 gives an error rather than being silently ignored.
+
+Instead of naming the catalogue files, a configuration can give the targets and leave
+\opt{model\_catalog} empty. The LS files that cover them are then found, downloaded and read
+automatically (Section~\ref{sec:lsfiles}):
+
+\begin{lstlisting}
+workdir: work/my_targets
+ls_release: dr10
+ls_targets: targets.csv        # columns ra, dec [, radius_arcsec]
+ls_download: true              # or run `sxforce ls-files -c my.yaml --download` first
+spherex_collection: [spherex_dr1]
+\end{lstlisting}
 
 \subsection{Running}
 
@@ -391,7 +405,7 @@ correction refines it (Section~\ref{sec:psf}).
 \begin{itemize}
 \item DR8: types PSF, REX, EXP, DEV and COMP; shapes in \code{shapeexp\_*} and \code{shapedev\_*};
   \code{fracdev} for COMP;
-\item DR9 and DR10: types PSF, REX, EXP, DEV and SER; \code{shape\_r}, \code{shape\_e1},
+\item DR9, DR10 and DR11: types PSF, REX, EXP, DEV and SER; \code{shape\_r}, \code{shape\_e1},
   \code{shape\_e2} and \code{sersic}.
 \end{itemize}
 
@@ -417,6 +431,71 @@ every source of \opt{margin\_catalogs}, are \emph{margin} sources: they are incl
 that reaches them but never reported. Each owned source is reported by exactly one run. With
 \opt{photsys: north} or \opt{south}, only sources of that LS photometric system are kept, so the
 two systems' versions of the same object are never both modelled.
+
+\subsection{Input files from targets (\texttt{ls-files})}
+\label{sec:lsfiles}
+
+\code{sxforce ls-files} finds, and with \code{-{}-download} downloads, the LS files that cover a
+set of targets (\code{catalog/ls\_files.py}). It works for DR8, DR9, DR10 and DR11, from the
+public NERSC portal (\opt{ls\_root}, default
+\url{https://portal.nersc.gov/cfs/cosmo/data/legacysurvey}) or from a local copy of the same
+directory tree, which is then read in place.
+
+\textbf{Targets.} A table of positions (\opt{ls\_targets}: CSV, FITS, Parquet or any format astropy
+reads, with RA and Dec in degrees and an optional \code{radius\_arcsec} column), a single cone
+(\opt{ls\_cone}), or, if neither is given, \opt{owned\_box}.
+
+\textbf{Area to cover.} The targets select the fit tiles they touch: a point target touches its
+own tile, and a target with a radius every tile its circle overlaps. A source can affect a tile's
+fit if it lies within $1.5\,r_\mathrm{tile} + $\opt{margin\_arcsec}$ + 2'$ of the tile centre
+(the tile's pixel bounding box, the fit margin and the template stamps). The files must therefore
+cover a circle of that radius about each selected tile. \code{prepare} uses the same distance to
+keep margin sources.
+
+\textbf{Which files.} Tractor catalogues cover 0.25$\times$0.25\,deg bricks (about 15--30\,MB
+each). Their edges come from the all-sky \code{survey-bricks.fits.gz} of the release. A brick has
+a catalogue in a region if it is listed in the \code{sha256sum} file of its \code{tractor/<RRR>/}
+directory. Sweeps cover 10$\times$5\,deg (DR8, DR9) or 5$\times$5\,deg (DR10, DR11) and are
+1--3\,GB each. Their extent is read from the file name (\code{sweep-<ra1><p|m><dec1>-<ra2><p|m>
+<dec2>.fits}), and the list of sweeps from the directory's \code{sha256sum} file. A file is
+selected if its RA/Dec rectangle comes within the coverage radius of a selected tile. The distance
+used is exact on the sphere: RA edges are arcs of great circles and Dec edges arcs of small
+circles. \opt{ls\_files: auto} chooses whichever kind needs fewer bytes; the sizes are read from
+the server. Bricks win for small fields, and sweeps once a field covers a good part of a sweep.
+
+\textbf{Regions.} DR8, DR9 and DR11 have a north (BASS/MzLS) and a south (DECam) reduction; DR10
+has south only. With \opt{ls\_region: auto}, each coverage circle takes files from the region of
+its positions, using the LS rule (north: Dec $\geq 32.375^\circ$ and Galactic $b>0$). A circle
+that crosses the boundary takes files from both regions. When the input mixes the two regions,
+\code{prepare} keeps from each file only the sources in its own region. North and south files
+overlap near the boundary and number their sources independently, so this keeps one copy of
+each object.
+
+\textbf{Downloads} keep the portal's directory layout under \opt{ls\_download\_dir}, by default
+the folder \code{legacysurvey} in the work directory. The folder can therefore serve as
+\opt{ls\_root} for later runs. Each file
+is downloaded to a temporary name, checked against its published SHA-256, and only then renamed.
+Files already on disk are skipped, or re-checked with \code{-{}-verify}.
+
+\textbf{In a run.} With an empty \opt{model\_catalog}, \code{prepare} reads the files listed in
+\code{<workdir>/ls\_files.json}. It writes this manifest (by running the search) if it is missing
+or was made with different settings. With \opt{ls\_download: true} it downloads missing files;
+otherwise it stops and asks for \code{sxforce ls-files -c <config> -{}-download}. For targets given
+as a table or cone, \opt{ls\_owned} decides what is measured. \code{tiles} (the default) measures
+every LS source in the selected fit tiles: the fits of those tiles have to be done anyway, so this
+costs nothing extra. \code{targets} measures only the sources within each target's radius. A box
+keeps the \opt{owned\_box} rule.
+
+\textbf{Without a run.} \code{sxforce-ls-files} (or \code{sxforce ls-files} without \code{-c})
+takes the targets on the command line, for example
+\begin{lstlisting}[language=bash]
+sxforce-ls-files --release dr11 --targets t.fits --radius 30 --download --dest ~/ls
+sxforce-ls-files --release dr9 --box 240 245 54 56 --kind sweeps --list
+sxforce-ls-files --release dr10 --cone 150.1 2.2 0.5 --pad-arcsec 0 --out files.json
+\end{lstlisting}
+It uses the default tiling to define the area. \code{-{}-pad-arcsec} switches to plain coverage:
+the target circles (or the box) widened by that amount, with no tiles. \code{-{}-list} prints the
+local path of every file, and \code{-{}-out} writes the manifest.
 
 \subsection{Templates}
 
@@ -570,10 +649,13 @@ visible in any one image: at 6.15$''$ resolution most LS sources are blended.}
 \label{sec:prior}
 
 With \opt{prior\_mode: ls\_sed}, each source's flux has a Gaussian prior from its LS photometry.
-The mean $\mu$ is the source's positive LS fluxes in $g,r,z,W1,W2,W3,W4$ (effective wavelengths
-0.477, 0.623, 0.913, 3.37, 4.62, 12.1 and 22.2\um) interpolated linearly in $\ln\lambda$ to the
-image's wavelength, and held flat beyond the first and last band. A source with no positive LS flux
-has $\mu=0$. The width is
+The mean $\mu$ is the source's positive LS fluxes in $g,r,i,z,W1,W2,W3,W4$ (effective
+wavelengths 0.477, 0.623, 0.780, 0.913, 3.37, 4.62, 12.1 and 22.2\um) interpolated linearly in
+$\ln\lambda$ to the image's wavelength, and held flat beyond the first and last band. The $i$ band
+exists only in the DECam (south) catalogues of DR10 and DR11. Where it is present it falls inside
+the SPHEREx D1 range and splits the long $r$--$z$ interval. Bands without a measurement (no
+coverage, so zero flux, or no column) are skipped. A source with no positive LS flux has
+$\mu=0$. The width is
 \begin{equation}
   \sigma_\mathrm{prior} = \max\big(s_\mathrm{p}\,|\mu|,\; k_\mathrm{p}\,\sigma_\mathrm{pix}\big),
   \qquad s_\mathrm{p}=\text{\opt{prior\_scale}}=5,\; k_\mathrm{p}=\text{\opt{prior\_floor\_nsigma}}=5,
@@ -1066,7 +1148,8 @@ workers, limited by CPU. The two-pass prior roughly doubles the photometry time.
 \code{prepare}, \code{index}, \code{plan}, \code{fetch}, \code{psf}, \code{phot}, \code{collect}
 (the stages of Section~\ref{sec:pipeline}); \code{run} (streaming); \code{run-all} (all staged
 stages in order); \code{prior2}; \code{wings}; \code{coverage}; \code{collections} (list the IRSA
-collections). Options:
+collections); \code{ls-files} (find and download the LS input files; its own options are listed
+at the end of this section). Options:
 
 \begin{xltabular}{\linewidth}{@{}l l Y@{}}
 \toprule Option & Command & Effect \\ \midrule \endhead
@@ -1090,6 +1173,34 @@ collections). Options:
 \textbf{Staged two-pass run}: \code{phot}, then \code{prior2} (builds the prior table),
 \code{phot --pass 2} and \code{collect}. With \opt{two\_pass: true}, \code{run} does all of this
 itself.
+
+\textbf{\code{sxforce ls-files} / \code{sxforce-ls-files}} (Section~\ref{sec:lsfiles}). With
+\code{-c}, the targets, release, tiling and folders come from the configuration, the options below
+override them, and the manifest is written to \code{<workdir>/ls\_files.json}.
+
+\begin{xltabular}{\linewidth}{@{}l Y@{}}
+\toprule Option & Effect \\ \midrule \endhead
+\bottomrule \endfoot
+\code{-c, -{}-config FILE} & run configuration (optional) \\
+\code{-{}-targets FILE} & table of targets (RA, Dec in deg; optional \code{radius\_arcsec}) \\
+\code{-{}-cone RA DEC R} & one cone (deg) \\
+\code{-{}-box RA0 RA1 DEC0 DEC1} & a box (deg) \\
+\code{-{}-radius ARCSEC} & radius of targets without a radius column (default 0) \\
+\code{-{}-ra-col}, \code{-{}-dec-col} & target column names, if not found automatically \\
+\code{-{}-release} & dr8, dr9, dr10 or dr11 (default dr10, or \opt{ls\_release}) \\
+\code{-{}-kind} & auto, bricks or sweeps (default auto) \\
+\code{-{}-region} & auto, north or south (default auto) \\
+\code{-{}-sweep-version V} & sweep directory (default 8.0, 9.0, 10.1, 11.0) \\
+\code{-{}-pad-arcsec A} & plain coverage: targets widened by A, no fit tiles (not with \code{-c}) \\
+\code{-{}-root URL|DIR} & the legacysurvey tree (default the NERSC portal) \\
+\code{-{}-dest DIR} & download folder (default \code{./legacysurvey}, or
+  \opt{ls\_download\_dir}) \\
+\code{-{}-download} & download the files not on disk \\
+\code{-{}-verify} & with \code{-{}-download}: re-check files already on disk \\
+\code{-{}-workers N} & download threads (default 4, or \opt{fetch\_workers}) \\
+\code{-{}-out FILE} & write the manifest (JSON) \\
+\code{-{}-list} & print the local path of every file \\
+\end{xltabular}
 
 %==================================================================================================
 \section{Configuration reference}

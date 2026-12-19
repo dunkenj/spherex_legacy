@@ -25,7 +25,7 @@ class Config:
     # Legacy Surveys sweep / Tractor files (glob patterns). Every source in them, inside
     # owned_box if given, is measured ("owned").
     model_catalog: list[str] = field(default_factory=list)
-    # Legacy Surveys release of the input files: dr8 | dr9 | dr10 (see catalog/ls_io.py).
+    # Legacy Surveys release of the input files: dr8 | dr9 | dr10 | dr11 (see catalog/ls_io.py).
     ls_release: str = "dr8"
     # [ra_min, ra_max, dec_min, dec_max] in deg: only sources inside are owned; the others are
     # modelled but not reported. None = the whole model_catalog.
@@ -34,6 +34,30 @@ class Config:
     margin_catalogs: list[str] = field(default_factory=list)
     # none | north | south: keep a single LS photometric system (DR8/DR9 overlap region).
     photsys: str = "none"
+
+    # ==== Legacy Surveys input files (sxforce ls-files; used when model_catalog is empty) ====
+    # Targets: a table (CSV, FITS, Parquet, ...) of RA/Dec in deg, optional radius_arcsec column;
+    # the LS bricks or sweeps covering them are found (and downloaded) for `prepare`.
+    ls_targets: str | None = None
+    # Or one cone [ra, dec, radius_deg]. With neither, owned_box is the target area.
+    ls_cone: list | None = None
+    # Radius (arcsec) of targets without a radius column.
+    ls_target_radius_arcsec: float = 0.0
+    # tiles: measure every source in the fit tiles touched by a target (same cost) | targets:
+    # only sources within a target's radius.
+    ls_owned: str = "tiles"
+    # bricks (Tractor catalogues) | sweeps | auto (fewer bytes to download).
+    ls_files: str = "auto"
+    # north | south | auto (by position; both near the boundary). DR10 has south only.
+    ls_region: str = "auto"
+    # The legacysurvey tree: the NERSC portal URL, or a local copy (read in place).
+    ls_root: str = "https://portal.nersc.gov/cfs/cosmo/data/legacysurvey"
+    # Download folder (same layout as ls_root). None = <workdir>/legacysurvey.
+    ls_download_dir: str | None = None
+    # Download missing files in `prepare` (otherwise run `sxforce ls-files --download` first).
+    ls_download: bool = False
+    # Sweep directory version; None = 8.0, 9.0, 10.1 or 11.0 for DR8-DR11.
+    ls_sweep_version: str | None = None
 
     # ==== SPHEREx archive ====
     # SPHEREx data release label (used for the cache layout).
@@ -264,7 +288,8 @@ class Config:
             raise ValueError(
                 f"Config keys {sorted(removed & set(raw))} were removed: every LS source in "
                 "model_catalog (inside owned_box, if set) is now measured. Associate external "
-                "catalogues downstream by src_id or position."
+                "catalogues downstream by src_id or position; ls_targets selects the area to "
+                "measure."
             )
         unknown = set(raw) - known
         if unknown:
