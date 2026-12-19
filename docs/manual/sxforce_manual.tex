@@ -145,15 +145,14 @@ pandas, pyarrow, pyvo, astroquery, pyyaml, requests, packaging and matplotlib. I
 from a clone of the repository:
 
 \begin{lstlisting}[language=bash]
-git clone https://github.com/dunkenj/spherex_lofar.git spherex_legacy
+git clone https://github.com/dunkenj/spherex_legacy.git
 cd spherex_legacy
 pip install -e .                     # package and sxforce command
 pip install -e ".[dev]"              # + pytest and ruff, for development
 conda install -c conda-forge scikit-sparse   # recommended (CHOLMOD)
 \end{lstlisting}
 
-The GitHub repository still carries its old name, \code{spherex\_lofar}; the Python package is
-\code{spherex\_legacy} and the distribution \code{spherex-legacy}.
+The Python package is \code{spherex\_legacy} and the distribution \code{spherex-legacy}.
 
 \textbf{CHOLMOD} (from \code{scikit-sparse}) is optional but about three times faster than the
 SuperLU fallback. It needs the SuiteSparse library, which conda-forge provides; plain \code{pip}
