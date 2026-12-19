@@ -18,6 +18,7 @@ from ..archive.cache import Cache, safe_name
 from ..archive.fetch import fetch_all
 from ..archive.index import ExposureIndex, build_index
 from ..archive.plan import plan_fetch, summarise
+from ..catalog import avoid
 from ..catalog.epoch import propagate
 from ..catalog.gaia import fetch_gaia, gaia_from_ls
 from ..catalog.ls_io import build_model
@@ -27,7 +28,7 @@ from ..models.render import PsfCorrection, render_template
 from ..models.seds import ls_sed_prior
 from ..phot.linear_backend import fit_linear
 from ..products.spectra import MEAS_COLUMNS, TILE_FIT_COLUMNS, collect, write_measurements
-from ..psf import gaia_psf
+from ..psf import gaia_psf, wings
 
 
 MODEL_ROW_GROUP = 20_000
@@ -56,6 +57,7 @@ def prepare(cfg):
     near = 2 * np.rad2deg(np.arcsin(np.clip(d / 2, 0, 1))) <= pad
     n_far = int((~near & ~model.owned).sum())
     model = model[near | model.owned].sort_values(["tile", "src_id"], kind="stable").reset_index(drop=True)
+    model["avoid_bits"] = avoid.build(cfg, model, Cache(cfg.work, cfg.spherex_release).gaia_dir, work)
     model.to_parquet(work / "model.parquet", row_group_size=MODEL_ROW_GROUP)   # sorted by tile: per-image reads
     tiles.to_parquet(work / "tiles.parquet")
     print(f"model sources: {len(model)} ({int(model.owned.sum())} owned, {int((~model.owned).sum())} margin; "
@@ -324,6 +326,9 @@ def _init_worker(cfg):
     _G["tiles"] = pd.read_parquet(cfg.work / "tiles.parquet").set_index("tile", drop=False)
     _G["grid"] = TileGrid(cfg.tile_nside, cfg.tile_ra_offset_deg)
     _G["cache"] = Cache(cfg.work, cfg.spherex_release)
+    _G["wings"] = wings.load(cfg)
+    f = cfg.work / "avoid_stars.parquet"
+    _G["mask_stars"] = (pd.read_parquet(f) if cfg.avoid_mask_star_gmax > 0 and f.exists() else None)
 
 
 def _image_model(cfg, grid, exp):
@@ -401,23 +406,34 @@ def measure_exposure(cfg, exp, rec, corr, psf_mode) -> int:
     sub = _image_model(cfg, grid, exp)
     if sub.empty:
         return 0
+    if _G.get("mask_stars") is not None:
+        avoid.mask_pixels(exp, _G["mask_stars"], cfg)               # zero ivar around the brightest stars
     ra, dec = propagate(sub.ra, sub.dec, sub.pmra, sub.pmdec, sub.ref_epoch, exp.mjd)
     x, y = exp.world_to_pix(ra, dec)
     hs = cfg.stamp_halfsize_pix
     marg = int(np.ceil(cfg.margin_arcsec / exp.pix_arcsec))
     zones = exp.zones_for(np.clip(x, 0, w - 1), np.clip(y, 0, h - 1))
     bg_origin = tuple(float(v) for v in exp.parent_pixels(0.0, 0.0))   # background mesh fixed to the parent image
+    xdet, ydet = (np.asarray(v, float) for v in exp.parent_pixels(x, y))   # 0-based parent-detector pixels
     rows, trecs = [], []
     owned = sub.owned.to_numpy()
     comp_arr = sub[_COMP_COLS].to_numpy(float)                       # (n, 10): c1_* then c2_*
     tpl_cache = {}                                                   # source -> template, shared by all tiles
+    wing = _G["wings"].get(rec.get("detector")) if _G.get("wings") is not None else None
+    whs = np.zeros(len(sub), int)
+    if wing is not None:                     # stamp half-size from each source's predicted flux vs pixel noise
+        good = exp.ivar > 0
+        pix_noise = float(np.median(1 / np.sqrt(exp.ivar[good]))) if good.any() else np.inf
+        mu_all, _ = ls_sed_prior(sub, float(np.median(exp.epsf.cwave)), 0.0, 1.0)
+        whs = np.ceil(wing.radius_for(mu_all, cfg.psf_wing_level * pix_noise)).astype(int)
 
     def template(i):
         t_ = tpl_cache.get(i)
         if t_ is None:
             c = comp_arr[i]
             t_ = render_template(exp.epsf.kernel(zones[i]), exp.epsf.ovsmp, x[i], y[i], [tuple(c[:5]), tuple(c[5:])],
-                                 exp.cd_arcsec, hs, cfg.point_like_r_arcsec, corr, cfg.ls_shape_flip_sign)
+                                 exp.cd_arcsec, hs, cfg.point_like_r_arcsec, corr, cfg.ls_shape_flip_sign,
+                                 wing, whs[i])
             tpl_cache[i] = t_
         return t_
 
@@ -436,7 +452,8 @@ def measure_exposure(cfg, exp, rec, corr, psf_mode) -> int:
         tin = tmask & (x >= 0) & (x < w) & (y >= 0) & (y < h)
         if not tin.any():
             continue
-        sel = np.flatnonzero((x > roi[0] - hs) & (x < roi[1] + hs) & (y > roi[2] - hs) & (y < roi[3] + hs))
+        reach = np.maximum(hs, whs)                                   # bright sources' wings reach further
+        sel = np.flatnonzero((x > roi[0] - reach) & (x < roi[1] + reach) & (y > roi[2] - reach) & (y < roi[3] + reach))
         tpl = [template(i) for i in sel]
         selset = set(sel.tolist())
         tcols = [int(np.flatnonzero(sel == i)[0]) for i in np.flatnonzero(tin) if i in selset]
@@ -475,6 +492,7 @@ def measure_exposure(cfg, exp, rec, corr, psf_mode) -> int:
             "chi2_red": res.chi2_red.astype(f4), "npix": res.npix.astype(np.int16),
             "blend_frac": res.blend_frac.astype(f4), "max_corr": res.max_corr.astype(f4), "max_corr_id": cid,
             "valid_frac": res.valid_frac.astype(f4),
+            "x_det": xdet[sel[tcols]].astype(f4), "y_det": ydet[sel[tcols]].astype(f4),
             "template_total": np.array([tpl[j].total if tpl[j] is not None else np.nan for j in tcols], f4)}))
         trecs.append(dict(
             image_id=obs, tile=int(t.tile), obs_id=rec.get("obs_id"), mjd=exp.mjd, detector=rec.get("detector", np.nan),

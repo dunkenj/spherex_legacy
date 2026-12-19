@@ -65,6 +65,13 @@ class Config:
     # this file (e.g. another run's psf_reference.parquet) or else built from a warm-up sample
     psf_reference: str | None = None
     psf_warmup_per_detector: int = 15
+    # PSF wings beyond the ePSF stamp (psf/wings.py)
+    psf_wings: bool | str | None = False   # false (EN1 P4 gate: modelled wings raised chi2 near bright stars) |
+                                           # default (packaged EN1 table) | path to a CSV from `sxforce wings`
+    psf_wing_normalise: str = "core"  # core: fluxes keep the ePSF convention | total: include the wing light
+    psf_wing_rin_pix: float = 3.5     # wing starts here (the ePSF holds the light inside)
+    psf_wing_rmax_pix: float = 20.0   # wing modelled to here
+    psf_wing_level: float = 0.05      # bright-source stamps extend to where the wing is this x pixel noise
     # photometry
     stamp_halfsize_pix: int = 7
     point_like_r_arcsec: float = 1.0
@@ -87,6 +94,27 @@ class Config:
     flag_corr_max: float = 0.95       # row flagged if max_corr exceeds this (near-degenerate neighbour)
     outlier_nsigma: float = 5.0       # row flagged if > this many sigma from its running spectral median
     outlier_window: int = 11          # running-median window (exposures, in wavelength order)
+    # collect: photometric self-calibration from the run's Gaia stars (products/selfcal.py)
+    selfcal: bool = True              # per-detector flat (quadratic in detector position) + per-image zero point
+    selfcal_gmag: list[float] = field(default_factory=lambda: [13.0, 18.5])   # Gaia G of calibrator stars
+    selfcal_min_snr: float = 30.0     # calibrator rows: S/N above this
+    selfcal_min_stars: int = 5        # images with fewer calibrator rows keep zero point 0
+    selfcal_zp_shrink: float = 5.0    # zero point x n / (n + this): damps images with few stars
+    error_floor: bool = True          # add the calibrators' excess fractional scatter in quadrature (x |flux|)
+    # prepare: avoidance flags (catalog/avoid.py) -> model.avoid_bits -> row flags BRIGHTSTAR / EXTENDED
+    avoid: bool = True
+    avoid_star_gmax: float = 13.0     # stars brighter than this (Gaia G) define avoidance zones
+    avoid_gaia_archive: bool = True   # bright stars from the Gaia archive (else the LS catalogue's Gaia stars)
+    avoid_star_r12_arcsec: float = 60.0   # zone radius for a G = 12 star ... (EN1 P4 gate: neighbours' median
+    avoid_star_slope: float = 0.3     # ... scaling as flux**slope         z and chi2 normal beyond 60" at G 11-13, 160" at G < 10)
+    avoid_star_rmax_arcsec: float = 300.0
+    avoid_extended_catalogs: list[str] = field(default_factory=lambda: ["xsc"])   # xsc = 2MASS XSC via IRSA TAP
+    avoid_extended_files: list[str] = field(default_factory=list)   # local catalogues (e.g. SGA: RA, DEC, D26, BA, PA)
+    avoid_gal_scale: float = 1.0      # galaxy ellipse: semi-major axis x this ...
+    avoid_gal_pad_arcsec: float = 6.0 # ... plus this
+    avoid_mask_star_gmax: float = 13.0  # > 0: zero the pixels within avoid_mask_frac x r(G) of stars brighter than this
+                                        # (EN1 P4 gate: neighbours outside the masks then fit like isolated sources)
+    avoid_mask_frac: float = 0.5
 
     @classmethod
     def from_yaml(cls, path: str | Path) -> "Config":

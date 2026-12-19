@@ -193,13 +193,16 @@ def stamp_halfsize(base_hs: int, r_arcsec: float, pix_arcsec: float) -> int:
 
 
 def render_template(psf, os, xs, ys, comps, cd_arcsec, hs=7, point_r=1.0,
-                    corr: PsfCorrection | None = None, flip=False) -> Template:
-    """comps: list of (n, r_arcsec, e1, e2, w). Returns the template for one source."""
+                    corr: PsfCorrection | None = None, flip=False, wing=None, wing_hs: int = 0) -> Template:
+    """comps: list of (n, r_arcsec, e1, e2, w). Returns the template for one source.
+    wing (psf.wings.WingProfile): the wing is added around the source centre and the template scaled
+    by wing.norm (1: per unit ePSF flux; 1/(1+W): per unit core + wing flux); wing_hs widens the stamp
+    for bright sources; the wing is added only when wing_hs > 0 (wing above the noise level somewhere)."""
     corr = corr or PsfCorrection()
     kern = as_kernel(psf)
     rmax = max([c[1] for c in comps if c[4] > 0] + [0.0])
     pix = float(np.sqrt(abs(np.linalg.det(cd_arcsec))))
-    hs = stamp_halfsize(hs, rmax, pix)
+    hs = max(stamp_halfsize(hs, rmax, pix), int(wing_hs) if wing is not None else 0)
     N = 2 * hs + 1
     ix0, iy0 = int(round(xs)) - hs, int(round(ys)) - hs
     stamp = np.zeros((N, N))
@@ -216,6 +219,10 @@ def render_template(psf, os, xs, ys, comps, cd_arcsec, hs=7, point_r=1.0,
             prof = _fine_profile(xf, yf, xs, ys, cd_arcsec, (n, r, e1, e2), cell_area, flip)
             fine += w * fftconvolve(prof, ker, mode="same")
         stamp += fine.reshape(N, os, N, os).sum(axis=(1, 3))
+    if wing is not None:
+        if wing_hs > 0:                      # the wing reaches the noise level somewhere: model it
+            stamp = stamp + sum(c[4] for c in comps if c[4] > 0) * wing.pixels(xs, ys, ix0, iy0, N)
+        stamp = stamp * wing.norm
     return Template(ix0, iy0, stamp)
 
 

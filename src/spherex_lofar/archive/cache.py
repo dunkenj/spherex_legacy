@@ -54,8 +54,8 @@ class Cache:
     # manifest
     def has(self, key: str, kind: str = "cutout") -> bool:
         with self._lock:
-            r = self.db.execute("SELECT status FROM files WHERE key=? AND kind=?", (key, kind)).fetchone()
-        return bool(r and r[0] == "ok")
+            r = self.db.execute("SELECT status, path FROM files WHERE key=? AND kind=?", (key, kind)).fetchone()
+        return bool(r and r[0] == "ok" and Path(r[1]).exists())     # a file removed behind our back is refetched
 
     def record(self, key, kind, path, status="ok", nbytes=0, version=None, mode=None, ra=None, dec=None, size=None):
         with self._lock:

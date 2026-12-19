@@ -18,7 +18,7 @@ STEPS = ["prepare", "index", "plan", "fetch", "psf", "phot", "collect"]
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="sxforce", description=__doc__)
-    ap.add_argument("command", choices=STEPS + ["run", "collections", "coverage", "run-all"])
+    ap.add_argument("command", choices=STEPS + ["run", "wings", "collections", "coverage", "run-all"])
     ap.add_argument("-c", "--config", default="config/example.yaml")
     ap.add_argument("--show-columns", action="store_true", help="index: print raw archive columns")
     ap.add_argument("--qa", action="store_true", help="psf: also write before/after PSF QA PNGs (work/psf_qa)")
@@ -28,6 +28,8 @@ def main(argv=None):
     ap.add_argument("--force", action="store_true", help="psf: recompute corrections even if up to date; phot: redo images already measured")
     ap.add_argument("--limit", type=int, default=None, help="run: only this many images (evenly spaced; tests)")
     ap.add_argument("--images", default=None, help="run: file with image_ids to process (one per line)")
+    ap.add_argument("--n-images", type=int, default=200, help="wings: images to measure")
+    ap.add_argument("--out", default=None, help="wings: output CSV (default <workdir>/psf_wings.csv)")
     a = ap.parse_args(argv)
     cfg = Config.from_yaml(a.config)
     if a.command == "collections":
@@ -37,6 +39,10 @@ def main(argv=None):
     if a.command == "coverage":
         from .products.coverage import report
         print(report(cfg, plot=a.plot))
+        return
+    if a.command == "wings":
+        from .psf.wing_measure import measure
+        measure(cfg, a.n_images, a.out)
         return
     todo = STEPS if a.command == "run-all" else [a.command]   # run-all: staged; `run`: streaming
     for s in todo:

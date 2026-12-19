@@ -17,6 +17,7 @@ sxforce psf     -c my.yaml --qa                # ... plus before/after PNGs in <
 sxforce phot    -c my.yaml                     # forced photometry
 sxforce run     -c my.yaml                     # OR, after prepare + index: streaming fetch -> PSF -> phot -> delete
                                                #   per image, then collect (bounded disk; resumable; --limit/--images)
+sxforce wings   -c my.yaml --n-images 200      # optional: re-measure the PSF wing table from a finished run
 sxforce coverage -c my.yaml --plot           # are all 6 detectors / 102 channels indexed, fetched and measured?
 sxforce collect -c my.yaml                     # spectra / spectra_binned / exposures .parquet (re-run to change thresholds)
 pytest                                          # synthetic tests (no network needed)
@@ -29,13 +30,35 @@ each as cutouts). Its PSF retry/fill decisions use a per-detector reference (`ps
 built from a warm-up sample of `psf_warmup_per_detector` images per detector). A killed run resumes
 with identical results.
 
+Calibration and environment (P4):
+- PSF wings (`psf_wings`, off by default): the pipeline ePSF covers only the PSF core (radius ~3.3 px);
+  stacked bright-star residuals show a faint radial wing (~6% of the core light within 20 px, falling as
+  ~r^-1.3). `sxforce wings` measures a per-detector table and `psf_wings: default | <csv>` adds it to the
+  templates of sources whose wing reaches `psf_wing_level` x the pixel noise. On EN1 this did not reduce
+  the residuals around bright stars (they are not azimuthal) and raised neighbours' chi2, so it is off;
+  bright stars are handled by the avoidance flags below.
+- Self-calibration (`collect`, `selfcal`): from the run's Gaia stars, a quadratic flat per detector and a
+  zero point per image, applied to every row (`cal` = applied factor), plus an error floor (the stars'
+  scatter beyond their errors, added in quadrature x flux). Logged in `selfcal.json`. A flat that is linear
+  along the dispersion direction is degenerate with stellar SED slopes and is not constrained.
+- Avoidance (`prepare`, `avoid*`): sources within r(G) of Gaia stars brighter than `avoid_star_gmax`
+  (BRIGHTSTAR) or inside 2MASS XSC (IRSA TAP) / local SGA ellipses (EXTENDED) are flagged, alongside LS
+  MASKBITS; the zones are written to `avoid_stars.parquet` / `avoid_galaxies.parquet`. Flags are
+  informational (`AVOID_FLAGS`); `spectra_binned.parquet` carries them per source as `src_flags`.
+  Pixels within `avoid_mask_frac` x r(G) of stars brighter than `avoid_mask_star_gmax` (default G < 13,
+  half the flag radius) are zeroed before photometry: the stars' residuals otherwise propagate through
+  the shared fit to neighbours out to ~1-2 arcmin. Sources inside the masks (and those stars) get no
+  rows; on EN1 that is 1.8% of owned sources, and neighbours outside the masks then fit like isolated
+  sources, so BRIGHTSTAR is a conservative environment flag.
+
 Outputs (in `<workdir>`):
 - `spectra.parquet`: one row per (owned source, image) with `info_frac >= info_frac_min`: `src_id, tile, image_id,
   wave_um, bw_um, flux_ujy, err_ujy, prior_ujy, info_frac, chi2_red, npix, blend_frac, max_corr, max_corr_id,
-  valid_frac, template_total, flag_bits` (bits in `products/spectra.py`; `QUALITY_FLAGS` mark rows to drop).
+  valid_frac, template_total, x_det, y_det, cal, flag_bits` (bits in `products/spectra.py`; `QUALITY_FLAGS` mark rows to drop).
 - `spectra_binned.parquet`: every owned source, inverse-variance weighted per nominal channel (102) from rows
-  without quality flags: `src_id, channel, wave_um, flux_ujy, err_ujy, n, chi2_red, info_frac`.
+  without quality flags: `src_id, channel, wave_um, flux_ujy, err_ujy, n, chi2_red, info_frac, src_flags`.
 - `exposures.parquet`: one row per (image, tile) fit: image metadata, PSF correction, background (mean of
   the mesh over the ROI), solver, median chi2 (`img_bad`), sampled local/exact error ratio.
 - `run_summary.json` (`run`): per run: images, CPU s/image (PSF, phot), peak disk, bytes fetched, wall time.
+- `selfcal.json`: flat coefficients per detector, zero-point rms, error floor.
 - `psf_reference.parquet`: per-detector PSF correction statistics (reusable via `psf_reference`).

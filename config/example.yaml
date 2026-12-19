@@ -57,6 +57,14 @@ psf_qa_n: 6                   # exposures (spread in wavelength) shown by `sxfor
 psf_reference: null           # a psf_reference.parquet (written by `psf` or a previous `run`); null = warm-up
 psf_warmup_per_detector: 15   # warm-up sample (PSF fit only, fetched again for photometry)
 
+# PSF wings beyond the ePSF stamp: templates per unit total light (within psf_wing_rmax_pix)
+psf_wings: false              # false | default (packaged EN1 table) | path to a CSV from `sxforce wings`
+                              # (off: on EN1 the modelled radial wing raised neighbours' chi2 near bright stars)
+psf_wing_rin_pix: 3.5
+psf_wing_normalise: core      # core: keep the ePSF flux convention | total: include the wing light
+psf_wing_rmax_pix: 20.0
+psf_wing_level: 0.05          # bright-source stamps reach where the wing falls to this x pixel noise
+
 # --- photometry (linear solver) ---------------------------------------------
 stamp_halfsize_pix: 7
 point_like_r_arcsec: 1.0      # LS sources with r_eff below this are treated as PSF
@@ -80,3 +88,25 @@ flag_valid_min: 0.8
 flag_corr_max: 0.95
 outlier_nsigma: 5.0             # flag rows this far from the source's running spectral median
 outlier_window: 11
+# self-calibration from the run's Gaia stars (flat per detector, zero point per image, error floor)
+selfcal: true
+selfcal_gmag: [13.0, 18.5]
+selfcal_min_snr: 30.0
+selfcal_min_stars: 5
+selfcal_zp_shrink: 5.0
+error_floor: true
+
+# ---- prepare: avoidance flags (BRIGHTSTAR / EXTENDED; informational, like LS MASKBITS) ----
+avoid: true
+avoid_star_gmax: 13.0           # Gaia stars brighter than this ...
+avoid_gaia_archive: true        # ... from the Gaia archive (false: the LS catalogue's Gaia stars)
+avoid_star_r12_arcsec: 60.0     # zone radius at G = 12, scaling as flux**avoid_star_slope
+avoid_star_slope: 0.3
+avoid_star_rmax_arcsec: 300.0
+avoid_extended_catalogs: [xsc]  # 2MASS XSC via IRSA TAP (cached)
+avoid_extended_files: []        # e.g. an SGA-2020 FITS file (RA, DEC, D26 arcmin, BA, PA)
+avoid_gal_scale: 1.0
+avoid_gal_pad_arcsec: 6.0
+avoid_mask_star_gmax: 13.0      # zero pixels within avoid_mask_frac x r(G) of stars brighter than this (0 = off);
+                                # those stars and sources inside the masks get no rows
+avoid_mask_frac: 0.5

@@ -134,7 +134,7 @@ def test_process_exposure_recovers_fluxes(tmp_path, gauss_psf):
     # collect: products, flags and binned spectra
     from spherex_lofar.products.spectra import QUALITY_FLAGS, collect
     out = collect(cfg2)
-    assert set(out) == {"exposures.parquet", "spectra.parquet", "spectra_binned.parquet"}
+    assert set(out) == {"exposures.parquet", "spectra.parquet", "spectra_binned.parquet", "calibration"}
     sp_ = pd.read_parquet(cfg.work / "spectra.parquet")
     assert set(sp_.src_id) == {"t1", "t2", "t3"} and (sp_["flag_bits"] & QUALITY_FLAGS == 0).all()
     b = pd.read_parquet(cfg.work / "spectra_binned.parquet")
