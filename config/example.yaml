@@ -1,4 +1,4 @@
-# spherex_lofar example configuration (all paths relative to cwd unless absolute)
+# spherex_legacy example configuration (all paths relative to cwd unless absolute)
 workdir: work
 
 # --- input catalogue (sweep-only) -------------------------------------------
@@ -61,6 +61,13 @@ psf_min_stars: 8
 psf_max_stars: 100            # use only the brightest unsaturated stars per exposure (0 = no limit); main speed knob
 psf_stamp_halfsize_pix: 5     # star stamp half-size for the PSF fit
 psf_qa_n: 6                   # exposures (spread in wavelength) shown by `sxforce psf --qa`
+# poor PSF fits: refit from the band-average correction; if still poor, keep the best of refit / average / pipeline
+psf_retry: true
+psf_retry_chi2_tol: 0.05      # poor if chi2_after > (1 + tol) x chi2_before
+psf_retry_nsigma: 8.0         # poor if |ln scale - band median| > nsigma x robust sigma ...
+psf_retry_min_dlnscale: 0.1   # ... and > this
+psf_retry_max_shift_pix: 0.25 # poor if the centroid shift exceeds this (pixels)
+psf_fill_too_few: true        # images with < psf_min_stars stars get the band-average correction
 # `sxforce run` judges each image's PSF fit (retry / band-average fill) against a per-detector reference:
 psf_reference: null           # a psf_reference.parquet (written by `psf` or a previous `run`); null = warm-up
 psf_warmup_per_detector: 15   # warm-up sample (PSF fit only, fetched again for photometry)

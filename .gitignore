@@ -6,3 +6,11 @@ work/
 *.parquet
 .DS_Store
 .venv/
+.ruff_cache/
+# LaTeX build files (the manual's PDF and generated tables are kept)
+docs/manual/*.aux
+docs/manual/*.fdb_latexmk
+docs/manual/*.fls
+docs/manual/*.log
+docs/manual/*.out
+docs/manual/*.toc

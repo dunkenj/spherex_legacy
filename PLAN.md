@@ -1,4 +1,4 @@
-# spherex_lofar: plan
+# spherex_legacy: plan
 
 Forced photometry of Legacy Surveys (LS) sources on SPHEREx spectral images, producing a
 low-resolution 0.75-5 micron spectrum per source, for every LS source in one sweep (or a sub-area of one),
@@ -40,7 +40,7 @@ parallel on a cluster. Scaling plan: `PLAN_sweeps.md`.
 | fetch | archive/fetch, cache | cache/<release>/cutouts, psf |
 | psf | psf/gaia_psf | work/psf_corr/*.json |
 | phot | imaging/exposure, models/render, phot/linear_backend | work/meas/*.parquet |
-| collect | products/spectra | work/spectra.parquet |
+| collect | products/collect, catalogue, selfcal | work/catalogue.parquet (+ bins, images, exposures) |
 
 ## Channel coverage (all 102 channels)
 - Spectral images are the measured product: each image gives every source one measurement at the

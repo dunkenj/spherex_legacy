@@ -1,9 +1,12 @@
-# spherex_lofar
+# spherex_legacy
 
 Forced photometry of every Legacy Surveys source in a sweep (or a sub-area of one; DR8/DR9/DR10) on
 SPHEREx spectral images (DR1), built around a sparse linear PSF-fitting solver. No external target list:
-associate other catalogues downstream by `src_id` (`<brickname>_<objid>`) or position. See `PLAN.md`
-for design decisions and `PLAN_sweeps.md` for the sweep-scale plan.
+associate other catalogues downstream by `src_id` (`<brickname>_<objid>`) or position.
+
+**User manual: [`docs/manual/sxforce_manual.pdf`](docs/manual/sxforce_manual.pdf)** (installation, pipeline,
+fitting method and assumptions, calibration, output schema, every configuration option). Design notes
+and validation history: `PLAN.md` and `PLAN_sweeps.md`.
 
 ```bash
 pip install -e ".[dev]"                        # optional: conda install -c conda-forge scikit-sparse (CHOLMOD)
@@ -23,6 +26,16 @@ sxforce coverage -c my.yaml --plot           # are all 6 detectors / 102 channel
 sxforce collect -c my.yaml                     # catalogue / bins / images / exposures .parquet (re-run to change thresholds or bins)
 pytest                                          # synthetic tests (no network needed)
 ```
+
+Development: `pip install -e ".[dev]"` adds pytest and ruff. The code follows PEP 8 with a 99-character
+line limit and PEP 257 docstrings for public modules, classes and functions, checked by
+`ruff check src tests` and `ruff format --check src tests` (settings in `pyproject.toml`). The manual is
+built with `make -C docs/manual` (LaTeX); its option, flag, detector and column tables are generated from
+the code by `docs/make_tables.py`, so re-run it after changing `config.py`, where each option's comment
+is its documentation. The figures in `docs/manual/figures/` are not rebuilt by `make`: they need a finished
+run and its image cache. Regenerate them with
+`python docs/make_figures.py -c <run config> --image-cache <cache dir> [--only psf templates region spectrum]`
+(they were made from the EN1 0.5 deg² test run).
 
 Staged vs streaming: the staged stages keep every image on disk (`fetch` then `psf` then `phot`), which
 suits small areas and re-runs. `run` processes one image at a time: fetch (thread pool), PSF correction

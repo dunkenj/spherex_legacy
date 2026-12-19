@@ -13,7 +13,7 @@
 #   sxforce fetch       -c config/dr8_small_field.yaml
 #   sxforce psf         -c config/dr8_small_field.yaml
 #   sxforce phot        -c config/dr8_small_field.yaml
-#   sxforce collect     -c config/dr8_small_field.yaml   # -> spectra.parquet, spectra_binned.parquet, exposures.parquet
+#   sxforce collect     -c config/dr8_small_field.yaml   # -> catalogue.parquet, bins/images/exposures.parquet
 
 workdir: work/dr8_small
 

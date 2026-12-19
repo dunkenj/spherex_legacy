@@ -3,7 +3,7 @@ requires = ["setuptools>=64"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "spherex-lofar"
+name = "spherex-legacy"
 version = "0.1.0"
 description = "Forced photometry of optical (Legacy Surveys) source catalogues on SPHEREx spectral images"
 requires-python = ">=3.10"
@@ -17,10 +17,10 @@ s3 = ["fsspec", "s3fs"]
 cholmod = ["scikit-sparse>=0.5"]   # CHOLMOD sparse Cholesky for the photometry solver (SuperLU fallback otherwise)
 tractor = ["tractor"]          # optional reference backend (not required)
 psf = ["photutils"]            # optional empirical ePSF building
-dev = ["pytest"]
+dev = ["pytest", "ruff"]
 
 [project.scripts]
-sxforce = "spherex_lofar.cli:main"
+sxforce = "spherex_legacy.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -29,5 +29,22 @@ where = ["src"]
 testpaths = ["tests"]
 
 [tool.setuptools.package-data]
-"spherex_lofar.psf" = ["data/*.csv"]
-"spherex_lofar.products" = ["data/*.csv"]
+"spherex_legacy.psf" = ["data/*.csv"]
+"spherex_legacy.products" = ["data/*.csv"]
+
+[tool.ruff]
+line-length = 99                  # PEP 8 allows up to 99 by project agreement
+target-version = "py310"
+extend-exclude = ["work"]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "N", "B", "UP", "D1"]
+# Single upper-case names (A, N, C, S, X, ...) follow the maths in the docstrings (design and normal
+# matrices, sums); test modules need no docstrings.
+ignore = ["N803", "N806", "N812", "D105", "D107"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["D1"]
+
+[tool.ruff.format]
+docstring-code-format = false
