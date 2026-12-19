@@ -1,20 +1,37 @@
 import numpy as np
 import pandas as pd
-from spherex_lofar.catalog.ls_io import normalise
+
+from spherex_legacy.catalog.ls_io import normalise
 
 
 def test_dr8_comp_and_types():
-    raw = pd.DataFrame({
-        "brickname": ["0001p000"] * 5, "objid": [1, 2, 3, 4, 5], "ra": [1.0] * 5, "dec": [0.0] * 5,
-        "type": ["PSF", "REX", "COMP", "DEV", "DUP"], "brick_primary": [True] * 5,
-        "shapeexp_r": [0, 0.7, 2.0, 0, 0], "shapeexp_e1": [0, 0, 0.1, 0, 0], "shapeexp_e2": [0] * 5,
-        "shapedev_r": [0, 0, 3.0, 1.5, 0], "shapedev_e1": [0, 0, 0.2, 0.3, 0], "shapedev_e2": [0] * 5,
-        "fracdev": [0, 0, 0.25, 1.0, 0],
-        "ref_cat": ["G2", "", "", "", ""], "pmra": [5.0] + [np.nan] * 4, "pmdec": [1.0] + [np.nan] * 4,
-        "flux_g": [1.0] * 5, "flux_r": [1.0] * 5, "flux_z": [1.0] * 5, "flux_w1": [1.0] * 5, "flux_w2": [1.0] * 5,
-    })
+    raw = pd.DataFrame(
+        {
+            "brickname": ["0001p000"] * 5,
+            "objid": [1, 2, 3, 4, 5],
+            "ra": [1.0] * 5,
+            "dec": [0.0] * 5,
+            "type": ["PSF", "REX", "COMP", "DEV", "DUP"],
+            "brick_primary": [True] * 5,
+            "shapeexp_r": [0, 0.7, 2.0, 0, 0],
+            "shapeexp_e1": [0, 0, 0.1, 0, 0],
+            "shapeexp_e2": [0] * 5,
+            "shapedev_r": [0, 0, 3.0, 1.5, 0],
+            "shapedev_e1": [0, 0, 0.2, 0.3, 0],
+            "shapedev_e2": [0] * 5,
+            "fracdev": [0, 0, 0.25, 1.0, 0],
+            "ref_cat": ["G2", "", "", "", ""],
+            "pmra": [5.0] + [np.nan] * 4,
+            "pmdec": [1.0] + [np.nan] * 4,
+            "flux_g": [1.0] * 5,
+            "flux_r": [1.0] * 5,
+            "flux_z": [1.0] * 5,
+            "flux_w1": [1.0] * 5,
+            "flux_w2": [1.0] * 5,
+        }
+    )
     m = normalise(raw, "dr8")
-    assert len(m) == 4                                   # DUP dropped
+    assert len(m) == 4  # DUP dropped
     assert list(m.ls_type) == ["PSF", "REX", "COMP", "DEV"]
     comp = m.iloc[2]
     assert comp.c1_n == 1 and comp.c1_r == 2.0 and abs(comp.c1_w - 0.75) < 1e-9

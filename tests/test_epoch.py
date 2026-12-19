@@ -1,5 +1,6 @@
 import numpy as np
-from spherex_lofar.catalog.epoch import mjd_to_year, propagate
+
+from spherex_legacy.catalog.epoch import mjd_to_year, propagate
 
 
 def test_year():

@@ -1,41 +1,55 @@
-# spherex_lofar example configuration (all paths relative to cwd unless absolute)
+# spherex_legacy example configuration (all paths relative to cwd unless absolute)
 workdir: work
 
-# --- input catalogues -------------------------------------------------------
-# Model catalogue: ALL Legacy Surveys sources over the footprint (+ margin).
-# Neighbours must be modelled even if they are not targets (SPHEREx pixels ~6").
-model_catalog: ["data/ls_dr8/sweep-*.fits"]   # sweeps or brick tractor catalogues
+# --- input catalogue (sweep-only) -------------------------------------------
+# Every LS source in model_catalog inside owned_box is measured ("owned"); the rest of
+# model_catalog and any margin_catalogs (neighbouring sweeps) are modelled only, so sources near
+# the edge are deblended against their true neighbours. No external target list: associate other
+# catalogues (radio, X-ray, ...) downstream by src_id (<brickname>_<objid>) or position.
+model_catalog: ["data/ls_dr8/sweep-240p050-250p055.fits"]   # one sweep (or a subset file)
 ls_release: dr8                                # dr8 | dr9 | dr10
-# Targets (e.g. LoTSS-DR2 optical IDs). Matched to the model catalogue by
-# (brickname, objid) if both columns exist, else by position.
-targets: data/lotss_optical_ids.fits
-target_id_columns: {brickname: brickname, objid: objid}   # optional
-target_ra_col: ra
-target_dec_col: dec
-target_match_radius_arcsec: 1.0
+owned_box: null                                # [ra_min, ra_max, dec_min, dec_max]; null = the whole sweep
+margin_catalogs: []                            # neighbouring sweep files, for sources near the sweep edges
+photsys: none                                  # none | north | south (DR8/DR9: keep one photometric system)
 
 # --- SPHEREx archive --------------------------------------------------------
 spherex_release: dr1          # namespace for the local cache
-spherex_collection: null      # run `sxforce collections` and set the DR1 collection name
+spherex_collection: [spherex_dr1]   # IRSA SPHEREx intro tutorial queries `spherex_dr1`; also add the DR1 deep-field
+                                    # collection if `sxforce collections` lists one (the Spectrophotometry notebook includes deep fields)
+sia_maxrec: 200000                  # row cap per archive query; index stops if it is hit (truncated list = missing channels)
+skip_bad_astrometry: true           # skip images with FINAST != 0
 tap_url: https://irsa.ipac.caltech.edu/TAP
 min_version: "7.0"            # EPSF layout (see PSF tutorial); DR1/QR3 are >= 7
 index_chunk_nside: 32         # HEALPix chunk (~1.8 deg) for archive queries
 
 # --- fetching / cache -------------------------------------------------------
-fetch_backend: irsa_cutout    # irsa_cutout | full | s3 (s3 not implemented yet)
+fetch_backend: irsa_cutout    # irsa_cutout | full | mirror (copy from mirror_dir) | s3 (not implemented yet)
+# mirror_dir: other_work/cache  # fetch_backend: mirror -> another sxforce cache (pre-staged data, tests)
 full_download_fraction: 0.5   # fetch whole file if cutout box >= this fraction of image
 fetch_workers: 4
 fetch_pause_s: 0.2
 strip_epsf_from_cutouts: true # store ePSF table once per exposure (psf store)
+# streaming `sxforce run`: each image is fetched, measured and deleted
+stream_max_images: 0          # images on disk at once; 0 = 2 x workers + fetch_workers
+keep_cache: false             # keep images after measuring them (staged runs keep everything)
+# two-pass prior (P5): pass 2 refits every image with each neighbour held near its pass-1 spectrum
+# (leaving out the image being fitted); reported fluxes keep the LS-SED prior. Pass-1 products get a _pass1 suffix.
+two_pass: false
+keep_sweep_cache: true        # keep the images between passes (EN1 cutouts: ~6 GB); false = fetch them again
+prior2_kernel: 0.5            # pass-1 rows combined per nominal channel, Gaussian sigma in channel widths
+prior2_frac: 0.05             # fractional width added to a pass-1 prior
+prior2_max_weight: 1.0        # a pass-1 prior weighs at most this x the image's own data on the source
+prior2_tables: []             # neighbouring sweeps' prior_pass1.parquet (for this run's margin sources)
 
 # --- tiling -----------------------------------------------------------------
 tile_nside: 256               # HEALPix nested; ~0.23 deg tiles
+tile_ra_offset_deg: 0.0       # rotate the tiling in RA (tests that results do not depend on tile boundaries)
 margin_arcsec: 60
 
 # --- imaging ----------------------------------------------------------------
 subtract_zodi: true           # IMAGE retains zodiacal light; ZODI is the model (verify)
 ignore_flag_bits: []          # FLAGS bits NOT to mask (map from Explanatory Supplement)
-wavelength_source: zone       # zone (EPSF CWAVE) | wcs (WCS-WAVE)
+wavelength_source: wave_table   # WCS-WAVE interpolated per source (validated vs EPSF zones; falls back to zone)
 
 # --- PSF --------------------------------------------------------------------
 psf_mode: gaia_refined        # pipeline | gaia_refined
@@ -47,14 +61,71 @@ psf_min_stars: 8
 psf_max_stars: 100            # use only the brightest unsaturated stars per exposure (0 = no limit); main speed knob
 psf_stamp_halfsize_pix: 5     # star stamp half-size for the PSF fit
 psf_qa_n: 6                   # exposures (spread in wavelength) shown by `sxforce psf --qa`
+# poor PSF fits: refit from the band-average correction; if still poor, keep the best of refit / average / pipeline
+psf_retry: true
+psf_retry_chi2_tol: 0.05      # poor if chi2_after > (1 + tol) x chi2_before
+psf_retry_nsigma: 8.0         # poor if |ln scale - band median| > nsigma x robust sigma ...
+psf_retry_min_dlnscale: 0.1   # ... and > this
+psf_retry_max_shift_pix: 0.25 # poor if the centroid shift exceeds this (pixels)
+psf_fill_too_few: true        # images with < psf_min_stars stars get the band-average correction
+# `sxforce run` judges each image's PSF fit (retry / band-average fill) against a per-detector reference:
+psf_reference: null           # a psf_reference.parquet (written by `psf` or a previous `run`); null = warm-up
+psf_warmup_per_detector: 15   # warm-up sample (PSF fit only, fetched again for photometry)
+
+# PSF wings beyond the ePSF stamp: templates per unit total light (within psf_wing_rmax_pix)
+psf_wings: false              # false | default (packaged EN1 table) | path to a CSV from `sxforce wings`
+                              # (off: on EN1 the modelled radial wing raised neighbours' chi2 near bright stars)
+psf_wing_rin_pix: 3.5
+psf_wing_normalise: core      # core: keep the ePSF flux convention | total: include the wing light
+psf_wing_rmax_pix: 20.0
+psf_wing_level: 0.05          # bright-source stamps reach where the wing falls to this x pixel noise
 
 # --- photometry (linear solver) ---------------------------------------------
 stamp_halfsize_pix: 7
 point_like_r_arcsec: 1.0      # LS sources with r_eff below this are treated as PSF
-nonneg: true
-fit_background: true          # constant background per exposure per tile
+nonneg: neighbours_only         # all | neighbours_only (reported sources unbounded, neighbours >= 0) | none
+solver: auto                    # auto: CHOLMOD (scikit-sparse) if installed, else SuperLU
+fit_background: true
+bg_mesh_pix: 16               # background: bilinear mesh, nodes every 16 pix fixed to the parent image, fitted with
+                              # the sources (local, tiling-independent); 0 = one constant per tile ROI (biased)
 prior_mode: ls_sed            # ls_sed | none
 prior_scale: 5.0              # sigma = max(scale*|mu|, floor)
 prior_floor_nsigma: 5.0       # floor = this * median per-pixel noise
 ls_shape_flip_sign: false     # TODO(validate) orientation convention vs LS cutouts
 workers: 4
+err_check_n: 20                 # per fit, this many owned sources also get exact errors (logged in exposures.parquet)
+
+# ---- collect: reporting threshold and row flags (re-run `collect` to change; no refit needed) ----
+info_frac_min: 0.5              # per-exposure rows kept if info_frac = 1 - var_post/var_prior >= this
+img_chi2_max: 3.0               # flag an (image, tile) fit whose owned sources have median chi2_red above this
+flag_chi2_max: 5.0
+flag_valid_min: 0.8
+flag_corr_max: 0.95
+outlier_nsigma: 5.0             # flag rows this far from the source's running spectral median
+outlier_window: 11
+collect_batch_rows: 1000000     # collect: measurements read per batch (memory ~ one batch or one tile per worker)
+collect_workers: 0              # collect: processes (0 = workers)
+bins_per_detector: 17           # binned spectra: 17 = the SPHEREx nominal channels (102 bins); fewer merge contiguous
+                                # channels, e.g. 4 -> 24 bins; or one value per detector, e.g. [17, 17, 17, 17, 4, 4]
+# self-calibration from the run's Gaia stars (flat per detector, zero point per image, error floor)
+selfcal: true
+selfcal_gmag: [13.0, 18.5]
+selfcal_min_snr: 30.0
+selfcal_min_stars: 5
+selfcal_zp_shrink: 5.0
+error_floor: true
+
+# ---- prepare: avoidance flags (BRIGHTSTAR / EXTENDED; informational, like LS MASKBITS) ----
+avoid: true
+avoid_star_gmax: 13.0           # Gaia stars brighter than this ...
+avoid_gaia_archive: true        # ... from the Gaia archive (false: the LS catalogue's Gaia stars)
+avoid_star_r12_arcsec: 60.0     # zone radius at G = 12, scaling as flux**avoid_star_slope
+avoid_star_slope: 0.3
+avoid_star_rmax_arcsec: 300.0
+avoid_extended_catalogs: [xsc]  # 2MASS XSC via IRSA TAP (cached)
+avoid_extended_files: []        # e.g. an SGA-2020 FITS file (RA, DEC, D26 arcmin, BA, PA)
+avoid_gal_scale: 1.0
+avoid_gal_pad_arcsec: 6.0
+avoid_mask_star_gmax: 13.0      # zero pixels within avoid_mask_frac x r(G) of stars brighter than this (0 = off);
+                                # those stars and sources inside the masks get no rows
+avoid_mask_frac: 0.5
