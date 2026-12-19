@@ -1,46 +1,29 @@
 """Coverage diagnostics: are all detectors / spectral channels requested, fetched and fitted?
 
-Channels: the SPHEREx mosaic cube has 102 channels (6 bands x 17). The exact channel edges live in the
-cube's SPECTRAL_CHANNELS table; here a NOMINAL grid is used for diagnostics only: 17 channels per
-band, equal in ln(lambda), band edges from the IRSA intro tutorial. Measurements themselves are never
-binned - each carries its own wavelength.
+Channels: the 102 SPHEREx nominal channels (6 detectors x 17) of products/channels.py (IRSA
+SPECTRAL_CHANNELS table), with disjoint per-detector edges.
 """
 from __future__ import annotations
 
 import numpy as np
 import pandas as pd
 
-BANDS = [(1, 0.75, 1.09), (2, 1.10, 1.62), (3, 1.63, 2.41), (4, 2.42, 3.82), (5, 3.83, 4.41), (6, 4.42, 5.00)]
-N_PER_BAND = 17
+from .channels import N_SUBCHAN, assign_bin, make_bins
+
+N_PER_BAND = N_SUBCHAN
+BANDS = [(d, float(g.lo.min()), float(g.hi.max())) for d, g in make_bins().groupby("detector")]
 
 
 def nominal_channels() -> pd.DataFrame:
-    rows = []
-    for band, lo, hi in BANDS:
-        e = np.exp(np.linspace(np.log(lo), np.log(hi), N_PER_BAND + 1))
-        for k in range(N_PER_BAND):
-            rows.append(dict(band=band, channel=(band - 1) * N_PER_BAND + k, lo=e[k], hi=e[k + 1],
-                             centre=np.sqrt(e[k] * e[k + 1])))
-    return pd.DataFrame(rows)
+    """band (= detector), channel (0-101), lo, hi (disjoint within a detector), centre (nominal channel centre)."""
+    b = make_bins()
+    return pd.DataFrame({"band": b.detector, "channel": b.bin.astype(int), "lo": b.lo, "hi": b.hi,
+                         "centre": b.wave_nominal})
 
 
-def assign_channel(wave: np.ndarray, ch: pd.DataFrame) -> np.ndarray:
-    """Nominal channel index for each wavelength (-1 if outside every band, e.g. in the gaps)."""
-    out = np.full(len(wave), -1, int)
-    for r in ch.itertuples():
-        out[(wave >= r.lo) & (wave < r.hi)] = r.channel
-    # tolerate the small inter-band gaps: snap to the nearest channel centre within half a channel width
-    miss = out < 0
-    if miss.any():
-        c = ch.centre.to_numpy()
-        w = np.asarray(wave)[miss]
-        j = np.abs(np.log(w)[:, None] - np.log(c)[None]).argmin(axis=1)
-        half = 0.5 * np.log(ch.hi / ch.lo).to_numpy()[j]
-        ok = np.abs(np.log(w) - np.log(c[j])) <= half * 1.5
-        tmp = np.full(len(w), -1)
-        tmp[ok] = ch.channel.to_numpy()[j[ok]]
-        out[miss] = tmp
-    return out
+def assign_channel(wave: np.ndarray, ch: pd.DataFrame | None = None, detector=None) -> np.ndarray:
+    """Nominal channel per wavelength (-1 if none), by detector when given (see channels.assign_bin)."""
+    return assign_bin(wave, detector, make_bins())
 
 
 def stage_table(idx: pd.DataFrame, plan: pd.DataFrame, fetched: set, meas: pd.DataFrame | None) -> pd.DataFrame:
@@ -62,7 +45,7 @@ def channel_table(meas: pd.DataFrame, n_owned: int) -> pd.DataFrame:
     ch = nominal_channels()
     ch["n_meas"] = 0
     ch["n_sources"] = 0
-    idx = assign_channel(meas.wave_um.to_numpy(float), ch)
+    idx = assign_channel(meas.wave_um.to_numpy(float), ch, meas["detector"].to_numpy(float) if "detector" in meas else None)
     m = meas.assign(_ch=idx)
     m = m[m._ch >= 0]
     cnt = m.groupby("_ch").size()
@@ -106,7 +89,7 @@ def report(cfg, plot: bool = False) -> str:
         if len(empty):
             lines.append("Nominal channels with NO measurements: " + ", ".join(
                 f"{int(r.channel)}(band {int(r.band)}, {r.centre:.3f}um)" for r in empty.itertuples()))
-        per_src = meas.assign(_ch=assign_channel(meas.wave_um.to_numpy(float), nominal_channels()))
+        per_src = meas.assign(_ch=assign_channel(meas.wave_um.to_numpy(float), None, meas["detector"].to_numpy(float) if "detector" in meas else None))
         per_src = per_src[per_src._ch >= 0].groupby("src_id")._ch.nunique()
         lines.append(f"Channels covered per source: median {per_src.median():.0f}, "
                      f"min {per_src.min()}, max {per_src.max()}  (n={len(per_src)})")

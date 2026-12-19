@@ -117,15 +117,19 @@ Approach:
 
 ### 3.4 Outputs (per sweep)
 
-- `exposures.parquet`: one row per image (int32 index, image_id, obs_id, mjd, detector, psf_mode,
-  psf_scale/shift, version) and one per (image, tile) for background, solver status and n_free.
-- `meas/<image>.parquet` -> `spectra/` (per-exposure rows; float32, ~40 bytes per row):
-  - src_id, image index, tile, wave, bandwidth, flux, err, chi2_red, npix, blend_frac, max_corr and
-    its neighbour id, valid_frac, template_total;
-  - prior mean, `info_frac`, flags (outlier, maskbits-derived).
-  Written only for owned sources with `info_frac >= info_frac_min`.
-- `spectra_binned.parquet`: every owned source, 102 channels x (inverse-variance-weighted flux,
-  err, n, mean info_frac).
+Implemented after P5 (the per-row `spectra.parquet` / long `spectra_binned.parquet` of P2-P5 are replaced):
+
+- `catalogue.parquet`: one row per owned source (every one, measured or not). Source columns
+  (`src_id`, position, LS type, `src_flags`, `n_meas`, `n_good`); per-measurement arrays of length
+  `n_meas` (image index, detector, MJD, wavelength, flux, error, prior, `info_frac`, fit diagnostics,
+  `cal`, `flag_bits`, `bin`) with a `mask` array (failed, quality-flagged or `info_frac < info_frac_min`);
+  missing values NaN / -1 / ""; the binned spectrum as fixed-length arrays over `bins.parquet`, with `bin_mask`.
+- `bins.parquet`: the 102 SPHEREx nominal channels (IRSA SPECTRAL_CHANNELS table), disjoint per detector,
+  or `bins_per_detector` coarser bins that merge contiguous channels.
+- `images.parquet` (image index -> image metadata) and `exposures.parquet` (one row per (image, tile)).
+- On EN1 (24,521 owned sources, 6.78 M measurements): 472 MB (old products 450 MB), collect 39 s per pass;
+  124 measurements (0.002%, D5 at 4.44 um) fall outside every bin and are not binned; 4 bins per
+  detector reproduce the inverse-variance combination of the 17-channel bins exactly.
 
 ## 4. Evaluation of limitations and how the plan handles them
 

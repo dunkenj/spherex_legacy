@@ -20,7 +20,7 @@ sxforce run     -c my.yaml                     # OR, after prepare + index: stre
 sxforce prior2  -c my.yaml                     # two-pass (staged): pass-1 prior table; then `phot --pass 2`, `collect`
 sxforce wings   -c my.yaml --n-images 200      # optional: re-measure the PSF wing table from a finished run
 sxforce coverage -c my.yaml --plot           # are all 6 detectors / 102 channels indexed, fetched and measured?
-sxforce collect -c my.yaml                     # spectra / spectra_binned / exposures .parquet (re-run to change thresholds)
+sxforce collect -c my.yaml                     # catalogue / bins / images / exposures .parquet (re-run to change thresholds or bins)
 pytest                                          # synthetic tests (no network needed)
 ```
 
@@ -45,7 +45,7 @@ Calibration and environment (P4):
 - Avoidance (`prepare`, `avoid*`): sources within r(G) of Gaia stars brighter than `avoid_star_gmax`
   (BRIGHTSTAR) or inside 2MASS XSC (IRSA TAP) / local SGA ellipses (EXTENDED) are flagged, alongside LS
   MASKBITS; the zones are written to `avoid_stars.parquet` / `avoid_galaxies.parquet`. Flags are
-  informational (`AVOID_FLAGS`); `spectra_binned.parquet` carries them per source as `src_flags`.
+  informational (`AVOID_FLAGS`); `catalogue.parquet` carries them per source as `src_flags`.
   Pixels within `avoid_mask_frac` x r(G) of stars brighter than `avoid_mask_star_gmax` (default G < 13,
   half the flag radius) are zeroed before photometry: the stars' residuals otherwise propagate through
   the shared fit to neighbours out to ~1-2 arcmin. Sources inside the masks (and those stars) get no
@@ -65,13 +65,31 @@ sources get pass-1 rows from this sweep (`meas/margin/`), or from neighbouring s
 x0.87, isolated sources unchanged (ratio 0.9999), about twice the photometry time.
 
 Outputs (in `<workdir>`):
-- `spectra.parquet`: one row per (owned source, image) with `info_frac >= info_frac_min`: `src_id, tile, image_id,
-  wave_um, bw_um, flux_ujy, err_ujy, prior_ujy, info_frac, chi2_red, npix, blend_frac, max_corr, max_corr_id,
-  valid_frac, template_total, x_det, y_det, cal, flag_bits` (bits in `products/spectra.py`; `QUALITY_FLAGS` mark rows to drop).
-- `spectra_binned.parquet`: every owned source, inverse-variance weighted per nominal channel (102) from rows
-  without quality flags: `src_id, channel, wave_um, flux_ujy, err_ujy, n, chi2_red, info_frac, src_flags`.
+- `catalogue.parquet`: **one row per owned source** (all of them, measured or not; `products/catalogue.py`):
+  - source columns: `src_id, brickname, objid, ra, dec, ls_type, is_gaia, gaia_g, maskbits, tile, src_flags`
+    (AVOID_FLAGS bits), `n_meas`, `n_good`;
+  - measurement arrays, length `n_meas` (wavelength order): `image_idx` (row of `images.parquet`), `detector,
+    mjd, wave_um, bw_um, flux_ujy, err_ujy, prior_ujy, info_frac, chi2_red, npix, blend_frac, max_corr,
+    max_corr_id, valid_frac, template_total, x_det, y_det, cal, flag_bits, bin` and `mask`;
+  - `mask` is True for a measurement not to use: failed (non-finite flux or error; FLAG_FAILED, values NaN),
+    any quality flag, or prior-dominated (`info_frac < info_frac_min`); `flag_bits` says which
+    (bits in `products/spectra.py`). Missing values are NaN (floats), -1 (integers), "" (strings);
+  - binned spectrum, fixed-length arrays (one value per bin of `bins.parquet`): `bin_wave_um, bin_flux_ujy,
+    bin_err_ujy, bin_n, bin_chi2_red, bin_info_frac, bin_mask` (inverse-variance weighted over measurements
+    without quality flags, prior-dominated ones included; empty bins NaN / 0 with `bin_mask` True).
+  The bin table, flag bits, mask rule and units are also in the file's schema metadata (`catalogue.metadata`).
+  `catalogue.explode(path)` / `catalogue.binned(path)` give long tables. Read with `pd.read_parquet` (array
+  cells become numpy arrays) or `pyarrow.parquet.read_table`.
+- `bins.parquet`: the binned-spectrum wavelength bins. The default is the 102 SPHEREx nominal channels
+  (`products/data/spherex_channels.csv`, the SPECTRAL_CHANNELS table of the IRSA SPHEREx mosaic-cube tutorial;
+  detector ranges as in the IRSA Data Overview notebook), with edges made disjoint per detector (midpoints
+  between channel centres); a measurement is binned by its detector and wavelength. `bins_per_detector`
+  (one value, or six) merges contiguous nominal channels into fewer bins (e.g. 4: 5+4+4+4 channels), so a
+  coarse bin is exactly the union of its channels.
+- `images.parquet`: one row per image: `image_idx, image_id, obs_id, mjd, detector, version`.
 - `exposures.parquet`: one row per (image, tile) fit: image metadata, PSF correction, background (mean of
   the mesh over the ROI), solver, median chi2 (`img_bad`), sampled local/exact error ratio.
 - `run_summary.json` (`run`): per run: images, CPU s/image (PSF, phot), peak disk, bytes fetched, wall time.
 - `selfcal.json`: flat coefficients per detector, zero-point rms, error floor.
+- With `two_pass`, pass 1's products carry a `_pass1` suffix (`catalogue_pass1.parquet`, ...).
 - `psf_reference.parquet`: per-detector PSF correction statistics (reusable via `psf_reference`).

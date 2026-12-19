@@ -30,3 +30,4 @@ testpaths = ["tests"]
 
 [tool.setuptools.package-data]
 "spherex_lofar.psf" = ["data/*.csv"]
+"spherex_lofar.products" = ["data/*.csv"]

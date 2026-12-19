@@ -4,16 +4,17 @@ phot writes, per image, meas/<image>.parquet (one row per owned source measured 
 of them, whatever their info_frac) and meas/tile_fits/<image>.parquet (one row per (image, tile)
 fit). `collect` turns these into:
 
-  exposures.parquet       one row per (image, tile) fit: image metadata, PSF correction, background,
-                          solver, median chi2 and the `img_bad` flag
-  spectra.parquet         per-exposure rows with info_frac >= info_frac_min, with `flag_bits`
-  spectra_binned.parquet  every owned source: inverse-variance weighted flux per NOMINAL channel
-                          (102 = 6 bands x 17, coverage.nominal_channels) from unflagged rows
+  catalogue.parquet   one row per owned source: its measurements as arrays (with a `mask` array) and
+                      its binned spectrum as fixed-length arrays; see products/catalogue.py
+  bins.parquet        the wavelength bins of the binned spectra (products/channels.py: the 102 SPHEREx
+                      nominal channels, or bins_per_detector coarser bins merging them)
+  images.parquet      one row per image (image_idx in the catalogue -> image_id, obs_id, mjd, detector)
+  exposures.parquet   one row per (image, tile) fit: image metadata, PSF correction, background,
+                      solver, median chi2 and the `img_bad` flag
 
-Row flags (bitmask, `FLAG_*`): quality flags exclude a row from the binned product; MASKBITS,
-BRIGHTSTAR, EXTENDED (AVOID_FLAGS: source near a bright star / inside an extended galaxy, see
-catalog/avoid.py) and LOW_INFO are informational. The binned product carries `src_flags`, the
-source's AVOID_FLAGS bits, to cut on.
+Measurement flags (bitmask, `FLAG_*`): quality flags (QUALITY_FLAGS) and LOW_INFO set `mask`;
+MASKBITS, BRIGHTSTAR, EXTENDED (AVOID_FLAGS: source near a bright star / inside an extended galaxy,
+see catalog/avoid.py) are informational and also given per source as `src_flags`.
 """
 from __future__ import annotations
 
@@ -46,7 +47,10 @@ FLAG_LOW_INFO = 64     # info_frac < info_frac_min (such rows are only in the bi
 FLAG_FIT_FALLBACK = 128  # solved by the iterative fallback (direct solver's KKT check failed)
 FLAG_BRIGHTSTAR = 256  # within the avoidance radius of a bright star (Gaia; catalog/avoid.py; informational)
 FLAG_EXTENDED = 512    # inside an extended galaxy (2MASS XSC / SGA ellipse; informational)
-QUALITY_FLAGS = FLAG_OUTLIER | FLAG_IMG_BAD | FLAG_LOW_VALID | FLAG_HIGH_CHI2 | FLAG_DEGENERATE | FLAG_FIT_FALLBACK
+FLAG_FAILED = 1024     # no valid measurement (non-finite flux or error): values NaN
+QUALITY_FLAGS = (FLAG_OUTLIER | FLAG_IMG_BAD | FLAG_LOW_VALID | FLAG_HIGH_CHI2 | FLAG_DEGENERATE | FLAG_FIT_FALLBACK
+                 | FLAG_FAILED)
+MASK_FLAGS = QUALITY_FLAGS | FLAG_LOW_INFO   # catalogue `mask`: do not use these measurements
 AVOID_FLAGS = FLAG_MASKBITS | FLAG_BRIGHTSTAR | FLAG_EXTENDED   # environment flags: drop these for clean samples
 
 
@@ -82,16 +86,18 @@ def running_median(df: pd.DataFrame, window: int):
 def flag_rows(df: pd.DataFrame, fits: pd.DataFrame, model: pd.DataFrame, cfg, outliers: bool = True) -> np.ndarray:
     """Bitmask of FLAG_* per row. df must be sorted by (src_id, wave_um)."""
     from ..catalog.schema import MASKBITS_FLAG
-    f = np.zeros(len(df), np.int16)
+    f = np.zeros(len(df), np.int32)
 
     def put(mask, bit):
         nonlocal f
-        f |= np.where(mask, bit, 0).astype(np.int16)
+        f |= np.where(mask, bit, 0).astype(np.int32)
 
     fi = fits.set_index(["image_id", "tile"])
     key = pd.MultiIndex.from_arrays([df.image_id, df.tile])
     put(fi.img_bad.reindex(key).fillna(False).to_numpy(bool), FLAG_IMG_BAD)
     put(fi.solver.reindex(key).to_numpy() == "trf_fallback", FLAG_FIT_FALLBACK)
+    fl, er = df.flux_ujy.to_numpy(float), df.err_ujy.to_numpy(float)
+    put(~(np.isfinite(fl) & np.isfinite(er) & (er > 0)), FLAG_FAILED)
     put(df.valid_frac.to_numpy() < cfg.flag_valid_min, FLAG_LOW_VALID)
     put(df.chi2_red.to_numpy() > cfg.flag_chi2_max, FLAG_HIGH_CHI2)
     put(df.max_corr.to_numpy() > cfg.flag_corr_max, FLAG_DEGENERATE)
@@ -119,23 +125,36 @@ def flag_rows(df: pd.DataFrame, fits: pd.DataFrame, model: pd.DataFrame, cfg, ou
     return f
 
 
-def bin_spectra(df: pd.DataFrame) -> pd.DataFrame:
-    """Inverse-variance weighted mean per (source, nominal channel) over rows without quality flags."""
-    from .coverage import assign_channel, nominal_channels
-    ch = nominal_channels()
+def source_flags(model: pd.DataFrame) -> np.ndarray:
+    """AVOID_FLAGS bits per model source (LS MASKBITS, BRIGHTSTAR, EXTENDED), as on its measurements."""
+    from ..catalog.schema import MASKBITS_FLAG
+    f = np.where((model.maskbits.fillna(0).to_numpy().astype(np.int64) & MASKBITS_FLAG) != 0, FLAG_MASKBITS, 0)
+    if "avoid_bits" in model:
+        from ..catalog.avoid import AVOID_EXTENDED, AVOID_STAR
+        ab = model.avoid_bits.fillna(0).to_numpy().astype(np.int64)
+        f = f | np.where(ab & AVOID_STAR, FLAG_BRIGHTSTAR, 0) | np.where(ab & AVOID_EXTENDED, FLAG_EXTENDED, 0)
+    return f.astype(np.int32)
+
+
+def bin_spectra(df: pd.DataFrame, bins: pd.DataFrame | None = None) -> pd.DataFrame:
+    """Inverse-variance weighted mean per (source, bin) over rows without quality flags. Rows are binned
+    by detector (column `detector`, if present) and wavelength; bins default to the 102 nominal channels."""
+    from .channels import assign_bin, make_bins
+    bins = make_bins() if bins is None else bins
     d = df[(df["flag_bits"].to_numpy() & QUALITY_FLAGS) == 0]
-    d = d.assign(channel=assign_channel(d.wave_um.to_numpy(float), ch))
-    d = d[(d.channel >= 0) & (d.err_ujy > 0)]
+    det = d["detector"].to_numpy(float) if "detector" in d else None
+    d = d.assign(bin=assign_bin(d.wave_um.to_numpy(float), det, bins))
+    d = d[(d.bin >= 0) & (d.err_ujy > 0)]
     fl = d.flux_ujy.to_numpy(float)
     w = 1.0 / d.err_ujy.to_numpy(float) ** 2
     d = d.assign(_w=w, _wf=w * fl, _wl=w * d.wave_um.to_numpy(float), _wf2=w * fl ** 2)
-    a = d.groupby(["src_id", "channel"], sort=True).agg(
+    a = d.groupby(["src_id", "bin"], sort=True).agg(
         sw=("_w", "sum"), swf=("_wf", "sum"), swl=("_wl", "sum"), swf2=("_wf2", "sum"),
         n=("flux_ujy", "size"), info_frac=("info_frac", "mean")).reset_index()
     mean = a.swf / a.sw
     chi2 = (a.swf2 - a.sw * mean ** 2) / np.maximum(a.n - 1, 1)     # reduced chi2 of the combination
     return pd.DataFrame({
-        "src_id": a.src_id, "channel": a.channel.astype(np.int16),
+        "src_id": a.src_id, "bin": a.bin.astype(np.int16),
         "wave_um": (a.swl / a.sw).astype(np.float32),
         "flux_ujy": mean.astype(np.float32), "err_ujy": (1 / np.sqrt(a.sw)).astype(np.float32),
         "n": a.n.astype(np.int16), "chi2_red": np.where(a.n > 1, chi2, np.nan).astype(np.float32),
@@ -144,6 +163,8 @@ def bin_spectra(df: pd.DataFrame) -> pd.DataFrame:
 
 def collect(cfg, meas_dir: Path | None = None, suffix: str = "") -> dict:
     """Products from the per-image files in meas_dir (default <work>/meas), named <product><suffix>.parquet."""
+    from . import catalogue as C
+    from .channels import assign_bin, make_bins
     work = cfg.work
     md = Path(meas_dir) if meas_dir is not None else work / "meas"
     meas = _read_all(md, MEAS_COLUMNS)
@@ -151,18 +172,26 @@ def collect(cfg, meas_dir: Path | None = None, suffix: str = "") -> dict:
         raise FileNotFoundError(f"No measurement files in {md}; run `sxforce phot`")
     fits = _read_all(md / "tile_fits", TILE_FIT_COLUMNS)
     fits["img_bad"] = fits.med_chi2 > cfg.img_chi2_max
-    cols = ["src_id", "maskbits", "owned", "is_gaia", "ls_type", "gaia_g"]
     have = set(pq.read_schema(work / "model.parquet").names)
-    model = pd.read_parquet(work / "model.parquet", columns=[c for c in cols + ["avoid_bits"] if c in have])
+    want = C.SOURCE_COLUMNS + ["owned", "avoid_bits"]
+    model = pd.read_parquet(work / "model.parquet", columns=[c for c in want if c in have])
+    # images: one row each; image_idx is the catalogue's reference
+    images = (fits.sort_values("image_id").drop_duplicates("image_id")[["image_id", "obs_id", "mjd", "detector", "version"]]
+              .reset_index(drop=True))
+    images.insert(0, "image_idx", np.arange(len(images), dtype=np.int32))
+    fits = fits.merge(images[["image_id", "image_idx"]], on="image_id", how="left")
+    key = pd.MultiIndex.from_arrays([meas.image_id, meas.tile])
+    fi = fits.set_index(["image_id", "tile"])
+    meas["detector"] = fi.detector.reindex(key).to_numpy(float)
+    meas["mjd"] = fi.mjd.reindex(key).to_numpy(float)
+    meas["image_idx"] = pd.Index(images.image_id).get_indexer(meas.image_id).astype(np.int32)
     meas = meas.sort_values(["src_id", "wave_um"]).reset_index(drop=True)
     cal_note = "selfcal off"
     meas["cal"] = np.float32(1.0)
     if cfg.selfcal:                                   # photometric self-calibration from the run's Gaia stars
         from .selfcal import selfcal
-        det = fits.set_index(["image_id", "tile"]).detector.reindex(
-            pd.MultiIndex.from_arrays([meas.image_id, meas.tile])).to_numpy(float)
         pre = flag_rows(meas, fits, model, cfg, outliers=False)
-        fac, info = selfcal(meas, det, model, (pre & QUALITY_FLAGS) == 0, cfg)
+        fac, info = selfcal(meas, meas.detector.to_numpy(float), model, (pre & QUALITY_FLAGS) == 0, cfg)
         meas["flux_ujy"] = (meas.flux_ujy / fac).astype(np.float32)
         meas["err_ujy"] = (meas.err_ujy / fac).astype(np.float32)
         meas["cal"] = (1.0 / fac).astype(np.float32)
@@ -173,31 +202,48 @@ def collect(cfg, meas_dir: Path | None = None, suffix: str = "") -> dict:
                     + (f"zero-point rms {info['zp_rms']:.4f} over {info['n_images_zp']} images, error floor "
                        f"{info['floor']:.4f}" if info.get("status") == "ok" else ""))
     meas["flag_bits"] = flag_rows(meas, fits, model, cfg)
+    failed = (meas.flag_bits.to_numpy() & FLAG_FAILED) != 0
+    meas.loc[failed, ["flux_ujy", "err_ujy"]] = np.nan
+    meas["mask"] = (meas.flag_bits.to_numpy() & MASK_FLAGS) != 0
+    bins = make_bins(cfg.bins_per_detector)
+    meas["bin"] = assign_bin(meas.wave_um.to_numpy(float), meas.detector.to_numpy(float), bins).astype(np.int16)
     fits.sort_values(["image_id", "tile"]).to_parquet(work / f"exposures{suffix}.parquet", index=False)
-    keep = (meas.info_frac >= cfg.info_frac_min).to_numpy()
-    meas[keep].to_parquet(work / f"spectra{suffix}.parquet", index=False)
-    binned = bin_spectra(meas)
-    sf = meas.groupby("src_id").flag_bits.first() & AVOID_FLAGS           # per-source bits: same on every row
-    binned["src_flags"] = sf.reindex(binned.src_id).fillna(0).to_numpy().astype(np.int16)
-    binned.to_parquet(work / f"spectra_binned{suffix}.parquet", index=False)
-    nq = int(((meas["flag_bits"][keep] & QUALITY_FLAGS) > 0).sum())
+    images.to_parquet(work / f"images{suffix}.parquet", index=False)
+    bins.to_parquet(work / f"bins{suffix}.parquet", index=False)
+    binned = bin_spectra(meas, bins)
+    sources = model[model.owned].reset_index(drop=True)
+    meta = {"product": "sxforce per-source catalogue", "pass": suffix.strip("_") or "final",
+            "release": cfg.spherex_release, "ls_release": cfg.ls_release, "info_frac_min": cfg.info_frac_min,
+            "bins_per_detector": cfg.bins_per_detector,
+            "mask": "True = do not use: FAILED, any of QUALITY_FLAGS, or LOW_INFO (info_frac < info_frac_min)",
+            "flags": {k: v for k, v in globals().items() if k.startswith("FLAG_")},
+            "quality_flags": QUALITY_FLAGS, "avoid_flags": AVOID_FLAGS, "mask_flags": MASK_FLAGS}
+    tab = C.build(meas, sources, binned, bins, source_flags(sources), meta)
+    C.write(tab, work / f"catalogue{suffix}.parquet")
+    n_meas = tab.column("n_meas").to_numpy()
+    n_good = tab.column("n_good").to_numpy()
+    nq = int(((meas.flag_bits.to_numpy() & QUALITY_FLAGS) > 0).sum())
     return {
-        f"exposures{suffix}.parquet": f"{len(fits)} (image, tile) fits from {fits.image_id.nunique()} images "
-                             f"({int(fits.img_bad.sum())} flagged img_bad)",
-        f"spectra{suffix}.parquet": f"{int(keep.sum())} of {len(meas)} rows with info_frac >= {cfg.info_frac_min} for "
-                           f"{meas[keep].src_id.nunique()} of {int(model.owned.sum())} owned sources ({nq} with quality flags)",
-        f"spectra_binned{suffix}.parquet": f"{len(binned)} (source, channel) bins for {binned.src_id.nunique()} sources",
+        f"exposures{suffix}.parquet": f"{len(fits)} (image, tile) fits from {len(images)} images "
+                                      f"({int(fits.img_bad.sum())} flagged img_bad)",
+        f"catalogue{suffix}.parquet": f"{len(sources)} owned sources: {int((n_meas > 0).sum())} measured, "
+                                      f"{int((n_good > 0).sum())} with unmasked measurements; {len(meas)} measurements, "
+                                      f"{int((~meas['mask']).sum())} unmasked ({nq} with quality flags, "
+                                      f"{int(failed.sum())} failed); {len(bins)} bins, {len(binned)} filled",
         "calibration": cal_note,
     }
 
 
 class Spectrum:
-    """Convenience view of one source's measurements."""
-    def __init__(self, df: pd.DataFrame, src_id: str):
-        self.table = df[df.src_id == src_id].sort_values("wave_um")
+    """Convenience view of one source's measurements in a catalogue (path or pyarrow table)."""
+    def __init__(self, cat, src_id: str):
+        import pyarrow as pa
+        import pyarrow.compute as pc
+        from .catalogue import _table, explode
+        t = _table(cat)
+        t = t.filter(pc.equal(t.column("src_id"), pa.scalar(src_id)))
+        self.table = explode(t)
 
-    def arrays(self, quality_only: bool = True):
-        t = self.table
-        if quality_only and "flag_bits" in t:
-            t = t[(t["flag_bits"] & QUALITY_FLAGS) == 0]
+    def arrays(self, good_only: bool = True):
+        t = self.table[~self.table["mask"]] if good_only else self.table
         return t.wave_um.values, t.flux_ujy.values, t.err_ujy.values

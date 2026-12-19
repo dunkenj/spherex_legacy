@@ -97,25 +97,25 @@ def test_process_exposure_recovers_fluxes(tmp_path, gauss_psf):
     hl, w, true = make_exposure(psf, os_)
     cfg = Config(workdir=str(tmp_path), tile_nside=512, workers=1, prior_mode="none", psf_mode="pipeline")
     cache = Cache(cfg.work, cfg.spherex_release)
-    hl.writeto(cache.cutout_path("exp1_D4"), overwrite=True)
-    cache.record("exp1_D4", "cutout", cache.cutout_path("exp1_D4"))
+    hl.writeto(cache.cutout_path("exp1_D2"), overwrite=True)
+    cache.record("exp1_D2", "cutout", cache.cutout_path("exp1_D2"))
 
     write_model(cfg, true)
 
     stages._init_worker(cfg)
-    npairs = stages.process_exposure({"image_id": "exp1_D4", "obs_id": "exp1", "mjd": 60800.0, "detector": 4})
+    npairs = stages.process_exposure({"image_id": "exp1_D2", "obs_id": "exp1", "mjd": 60800.0, "detector": 2})
     assert npairs >= 1
-    meas = pd.read_parquet(cfg.work / "meas" / "exp1_D4.parquet")
-    fits_ = pd.read_parquet(cfg.work / "meas" / "tile_fits" / "exp1_D4.parquet")
+    meas = pd.read_parquet(cfg.work / "meas" / "exp1_D2.parquet")
+    fits_ = pd.read_parquet(cfg.work / "meas" / "tile_fits" / "exp1_D2.parquet")
     assert set(meas.src_id) == {"t1", "t2", "t3"}                 # owned only: the margin source "nb" is not reported
     assert len(fits_) == npairs
     fr = fits_.iloc[0]
-    assert fr.version == "7.0.5" and fr.image_id == "exp1_D4" and fr.obs_id == "exp1" and fr.detector == 4
+    assert fr.version == "7.0.5" and fr.image_id == "exp1_D2" and fr.obs_id == "exp1" and fr.detector == 2
     assert fr.wave_src == "wave_table" and fr.solver in ("cholmod", "superlu")
     for _, r in meas.iterrows():
         f = true[r.src_id][2]
         assert abs(r.flux_ujy - f) < 4 * r.err_ujy + 0.02 * f, (r.src_id, r.flux_ujy, f, r.err_ujy)
-        assert r.image_id == "exp1_D4" and r.info_frac == 1.0      # prior_mode none: data only
+        assert r.image_id == "exp1_D2" and r.info_frac == 1.0      # prior_mode none: data only
         ra, dec, _ = true[r.src_id]
         _, yy = w.all_world2pix(ra, dec, 0)
         assert abs(r.wave_um - (1.1 + 0.0004 * (yy + 1))) < 1e-5 and abs(r.bw_um - 0.03) < 1e-6   # float32
@@ -125,18 +125,26 @@ def test_process_exposure_recovers_fluxes(tmp_path, gauss_psf):
     # the same exposure with the wave table disabled falls back to the (coarser) zone wavelength
     cfg2 = Config(**{**cfg.__dict__, "wavelength_source": "zone"})
     cfg2.workdir = cfg.workdir
-    (cfg.work / "meas" / "exp1_D4.parquet").unlink()
+    (cfg.work / "meas" / "exp1_D2.parquet").unlink()
     stages._init_worker(cfg2)
-    stages.process_exposure({"image_id": "exp1_D4", "obs_id": "exp1", "mjd": 60800.0, "detector": 4})
-    m2 = pd.read_parquet(cfg.work / "meas" / "tile_fits" / "exp1_D4.parquet")
+    stages.process_exposure({"image_id": "exp1_D2", "obs_id": "exp1", "mjd": 60800.0, "detector": 2})
+    m2 = pd.read_parquet(cfg.work / "meas" / "tile_fits" / "exp1_D2.parquet")
     assert set(m2.wave_src) == {"zone"}
 
-    # collect: products, flags and binned spectra
-    from spherex_lofar.products.spectra import QUALITY_FLAGS, collect
+    # collect: per-source catalogue, flags and binned spectra
+    from spherex_lofar.products import catalogue as C
+    from spherex_lofar.products.spectra import collect
     out = collect(cfg2)
-    assert set(out) == {"exposures.parquet", "spectra.parquet", "spectra_binned.parquet", "calibration"}
-    sp_ = pd.read_parquet(cfg.work / "spectra.parquet")
-    assert set(sp_.src_id) == {"t1", "t2", "t3"} and (sp_["flag_bits"] & QUALITY_FLAGS == 0).all()
-    b = pd.read_parquet(cfg.work / "spectra_binned.parquet")
+    assert set(out) == {"exposures.parquet", "catalogue.parquet", "calibration"}
+    cat = pd.read_parquet(cfg.work / "catalogue.parquet")
+    assert sorted(cat.src_id) == ["t1", "t2", "t3"] and (cat.n_meas == 1).all() and (cat.n_good == 1).all()
+    assert all(len(cat[c].iloc[0]) == 1 for c in ("flux_ujy", "err_ujy", "mask", "image_idx", "bin"))
+    assert all(len(cat[c].iloc[0]) == 102 for c in ("bin_flux_ujy", "bin_mask"))
+    long = C.explode(cfg.work / "catalogue.parquet")
+    assert len(long) == 3 and not long["mask"].any() and (long.image_idx == 0).all() and (long.detector == 2).all()
+    b = C.binned(cfg.work / "catalogue.parquet")
     assert set(b.src_id) == {"t1", "t2", "t3"} and (b.n == 1).all()
+    assert (b.bin >= 17).all() and (b.bin < 34).all()                # detector 2's bins
     assert len(pd.read_parquet(cfg.work / "exposures.parquet")) == npairs
+    assert list(pd.read_parquet(cfg.work / "images.parquet").image_id) == ["exp1_D2"]
+    assert C.metadata(cfg.work / "catalogue.parquet")["bins_per_detector"] == 17

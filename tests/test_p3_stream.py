@@ -15,13 +15,13 @@ from test_e2e_synthetic import make_exposure, write_model
 def _plan(ids, ra=150.0, dec=2.0):
     return pd.DataFrame({"image_id": ids, "obs_id": [i.split("_")[0] for i in ids], "access_url": "",
                          "mode": "cutout", "ra_c": ra, "dec_c": dec, "size_deg": 0.2, "n_tiles": 1,
-                         "est_mb": 1.0, "mjd": 60800.0, "detector": 4})
+                         "est_mb": 1.0, "mjd": 60800.0, "detector": 2})
 
 
 def test_streaming_run_measures_and_deletes(tmp_path, gauss_psf):
     psf, os_ = gauss_psf
     hl, _, true = make_exposure(psf, os_)
-    ids = [f"e{k}_D4" for k in range(5)]
+    ids = [f"e{k}_D2" for k in range(5)]
     src = Cache(tmp_path / "mirror", "dr1")                       # pre-staged images (mirror backend)
     for i in ids:
         hl.writeto(src.cutout_path(i), overwrite=True)
@@ -44,7 +44,7 @@ def test_streaming_run_measures_and_deletes(tmp_path, gauss_psf):
         pd.testing.assert_frame_equal(meas[i].drop(columns="image_id").reset_index(drop=True),
                                       meas[ids[0]].drop(columns="image_id").reset_index(drop=True))
     assert set(meas[ids[0]].src_id) == {"t1", "t2", "t3"}
-    assert (cfg.work / "spectra_binned.parquet").exists()
+    assert (cfg.work / "catalogue.parquet").exists()
 
     # the same result as the staged phot stage on a kept image
     stg = Config(**{**cfg.__dict__, "workdir": str(tmp_path / "staged"), "fetch_backend": "irsa_cutout"})

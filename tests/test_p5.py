@@ -73,10 +73,10 @@ def test_two_pass_synthetic(tmp_path, gauss_psf):
     recs = []
     for k, seed in enumerate((3, 4)):
         hl, w, true = make_exposure(psf, os_, seed, nb_sep_pix=1.2)
-        name = f"exp{k}_D4"
+        name = f"exp{k}_D2"
         hl.writeto(cache.cutout_path(name), overwrite=True)
         cache.record(name, "cutout", cache.cutout_path(name))
-        recs.append({"image_id": name, "obs_id": f"exp{k}", "mjd": 60800.0, "detector": 4})
+        recs.append({"image_id": name, "obs_id": f"exp{k}", "mjd": 60800.0, "detector": 2})
     write_model(cfg, true)
     m = pd.read_parquet(cfg.work / "model.parquet")              # LS fluxes = truth (flat SED), as for real priors
     for c in ["flux_g", "flux_r", "flux_z", "flux_w1", "flux_w2"]:
@@ -84,29 +84,29 @@ def test_two_pass_synthetic(tmp_path, gauss_psf):
     m.to_parquet(cfg.work / "model.parquet")
     stages._init_worker(cfg, 1)
     stages.process_exposure(recs[0])
-    margin = pd.read_parquet(cfg.work / "meas" / "margin" / "exp0_D4.parquet")
+    margin = pd.read_parquet(cfg.work / "meas" / "margin" / "exp0_D2.parquet")
     assert list(margin.src_id) == ["nb"]
     # one image only: its own rows are left out, so pass 2 == pass 1
     stages.prior2_stage(cfg)
     stages._init_worker(cfg, 2)
     stages.process_exposure(recs[0])
-    p1 = pd.read_parquet(cfg.work / "meas" / "exp0_D4.parquet").set_index("src_id")
-    p2 = pd.read_parquet(cfg.work / "meas_pass2" / "exp0_D4.parquet").set_index("src_id")
+    p1 = pd.read_parquet(cfg.work / "meas" / "exp0_D2.parquet").set_index("src_id")
+    p2 = pd.read_parquet(cfg.work / "meas_pass2" / "exp0_D2.parquet").set_index("src_id")
     assert np.allclose(p1.flux_ujy, p2.flux_ujy, rtol=1e-5) and np.allclose(p1.err_ujy, p2.err_ujy, rtol=1e-5)
     # second image measured in pass 1 -> pass 2 of image 0 uses it for the neighbour
     stages._init_worker(cfg, 1)
     stages.process_exposure(recs[1])
     stages.prior2_stage(cfg, rebuild=True)
-    (cfg.work / "meas_pass2" / "exp0_D4.parquet").unlink()
+    (cfg.work / "meas_pass2" / "exp0_D2.parquet").unlink()
     stages._init_worker(cfg, 2)
     stages.process_exposure(recs[0])
-    p2 = pd.read_parquet(cfg.work / "meas_pass2" / "exp0_D4.parquet").set_index("src_id")
+    p2 = pd.read_parquet(cfg.work / "meas_pass2" / "exp0_D2.parquet").set_index("src_id")
     assert p2.loc["t1", "err_ujy"] < 0.95 * p1.loc["t1", "err_ujy"]           # blended with nb
     assert abs(p2.loc["t3", "err_ujy"] / p1.loc["t3", "err_ujy"] - 1) < 0.01   # isolated: unchanged
     for s_ in ("t1", "t2", "t3"):
         assert abs(p2.loc[s_, "flux_ujy"] - true[s_][2]) < 4 * p2.loc[s_, "err_ujy"] + 0.02 * true[s_][2]
     out = stages.collect_stage(cfg)
-    assert (cfg.work / "spectra_pass1.parquet").exists() and (cfg.work / "spectra.parquet").exists()
+    assert (cfg.work / "catalogue_pass1.parquet").exists() and (cfg.work / "catalogue.parquet").exists()
 
 
 def test_fit_linear_extra_prior_reported_without_own(gauss_psf, cd):
