@@ -32,9 +32,11 @@ REQUIRED = [
 # LS MASKBITS (DR8-DR10): BRIGHT, MEDIUM (bright stars), GALAXY (LSLGA/SGA large galaxy), CLUSTER
 MASKBITS_FLAG = (1 << 1) | (1 << 11) | (1 << 12) | (1 << 13)
 NORTH_DEC_MIN = 32.375  # LS north/south split: north = Dec >= 32.375 and Galactic b > 0
+# ordered by wavelength (the prior interpolates in this order)
 FLUX_COLUMNS = [
     "flux_g",
     "flux_r",
+    "flux_i",  # DR10/DR11 south (DECam) only; missing or zero elsewhere
     "flux_z",
     "flux_w1",
     "flux_w2",
@@ -45,6 +47,7 @@ FLUX_COLUMNS = [
 EFF_WAVE_UM = {
     "flux_g": 0.477,
     "flux_r": 0.623,
+    "flux_i": 0.780,
     "flux_z": 0.913,
     "flux_w1": 3.37,
     "flux_w2": 4.62,

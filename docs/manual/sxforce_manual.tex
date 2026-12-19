@@ -649,10 +649,13 @@ visible in any one image: at 6.15$''$ resolution most LS sources are blended.}
 \label{sec:prior}
 
 With \opt{prior\_mode: ls\_sed}, each source's flux has a Gaussian prior from its LS photometry.
-The mean $\mu$ is the source's positive LS fluxes in $g,r,z,W1,W2,W3,W4$ (effective wavelengths
-0.477, 0.623, 0.913, 3.37, 4.62, 12.1 and 22.2\um) interpolated linearly in $\ln\lambda$ to the
-image's wavelength, and held flat beyond the first and last band. A source with no positive LS flux
-has $\mu=0$. The width is
+The mean $\mu$ is the source's positive LS fluxes in $g,r,i,z,W1,W2,W3,W4$ (effective
+wavelengths 0.477, 0.623, 0.780, 0.913, 3.37, 4.62, 12.1 and 22.2\um) interpolated linearly in
+$\ln\lambda$ to the image's wavelength, and held flat beyond the first and last band. The $i$ band
+exists only in the DECam (south) catalogues of DR10 and DR11. Where it is present it falls inside
+the SPHEREx D1 range and splits the long $r$--$z$ interval. Bands without a measurement (no
+coverage, so zero flux, or no column) are skipped. A source with no positive LS flux has
+$\mu=0$. The width is
 \begin{equation}
   \sigma_\mathrm{prior} = \max\big(s_\mathrm{p}\,|\mu|,\; k_\mathrm{p}\,\sigma_\mathrm{pix}\big),
   \qquad s_\mathrm{p}=\text{\opt{prior\_scale}}=5,\; k_\mathrm{p}=\text{\opt{prior\_floor\_nsigma}}=5,
