@@ -142,12 +142,14 @@ def bin_spectra(df: pd.DataFrame) -> pd.DataFrame:
         "info_frac": a.info_frac.astype(np.float32)})
 
 
-def collect(cfg) -> dict:
+def collect(cfg, meas_dir: Path | None = None, suffix: str = "") -> dict:
+    """Products from the per-image files in meas_dir (default <work>/meas), named <product><suffix>.parquet."""
     work = cfg.work
-    meas = _read_all(work / "meas", MEAS_COLUMNS)
+    md = Path(meas_dir) if meas_dir is not None else work / "meas"
+    meas = _read_all(md, MEAS_COLUMNS)
     if meas.empty:
-        raise FileNotFoundError(f"No measurement files in {work / 'meas'}; run `sxforce phot`")
-    fits = _read_all(work / "meas" / "tile_fits", TILE_FIT_COLUMNS)
+        raise FileNotFoundError(f"No measurement files in {md}; run `sxforce phot`")
+    fits = _read_all(md / "tile_fits", TILE_FIT_COLUMNS)
     fits["img_bad"] = fits.med_chi2 > cfg.img_chi2_max
     cols = ["src_id", "maskbits", "owned", "is_gaia", "ls_type", "gaia_g"]
     have = set(pq.read_schema(work / "model.parquet").names)
@@ -166,25 +168,25 @@ def collect(cfg) -> dict:
         meas["cal"] = (1.0 / fac).astype(np.float32)
         if cfg.error_floor and info.get("status") == "ok":
             meas["err_ujy"] = np.hypot(meas.err_ujy, info["floor"] * np.abs(meas.flux_ujy)).astype(np.float32)
-        (work / "selfcal.json").write_text(json.dumps(info, indent=1))
+        (work / f"selfcal{suffix}.json").write_text(json.dumps(info, indent=1))
         cal_note = (f"selfcal: {info.get('status')}, {info.get('n_stars', 0)} stars / {info.get('n_star_rows', 0)} rows; "
                     + (f"zero-point rms {info['zp_rms']:.4f} over {info['n_images_zp']} images, error floor "
                        f"{info['floor']:.4f}" if info.get("status") == "ok" else ""))
     meas["flag_bits"] = flag_rows(meas, fits, model, cfg)
-    fits.sort_values(["image_id", "tile"]).to_parquet(work / "exposures.parquet", index=False)
+    fits.sort_values(["image_id", "tile"]).to_parquet(work / f"exposures{suffix}.parquet", index=False)
     keep = (meas.info_frac >= cfg.info_frac_min).to_numpy()
-    meas[keep].to_parquet(work / "spectra.parquet", index=False)
+    meas[keep].to_parquet(work / f"spectra{suffix}.parquet", index=False)
     binned = bin_spectra(meas)
     sf = meas.groupby("src_id").flag_bits.first() & AVOID_FLAGS           # per-source bits: same on every row
     binned["src_flags"] = sf.reindex(binned.src_id).fillna(0).to_numpy().astype(np.int16)
-    binned.to_parquet(work / "spectra_binned.parquet", index=False)
+    binned.to_parquet(work / f"spectra_binned{suffix}.parquet", index=False)
     nq = int(((meas["flag_bits"][keep] & QUALITY_FLAGS) > 0).sum())
     return {
-        "exposures.parquet": f"{len(fits)} (image, tile) fits from {fits.image_id.nunique()} images "
+        f"exposures{suffix}.parquet": f"{len(fits)} (image, tile) fits from {fits.image_id.nunique()} images "
                              f"({int(fits.img_bad.sum())} flagged img_bad)",
-        "spectra.parquet": f"{int(keep.sum())} of {len(meas)} rows with info_frac >= {cfg.info_frac_min} for "
+        f"spectra{suffix}.parquet": f"{int(keep.sum())} of {len(meas)} rows with info_frac >= {cfg.info_frac_min} for "
                            f"{meas[keep].src_id.nunique()} of {int(model.owned.sum())} owned sources ({nq} with quality flags)",
-        "spectra_binned.parquet": f"{len(binned)} (source, channel) bins for {binned.src_id.nunique()} sources",
+        f"spectra_binned{suffix}.parquet": f"{len(binned)} (source, channel) bins for {binned.src_id.nunique()} sources",
         "calibration": cal_note,
     }
 

@@ -32,6 +32,14 @@ strip_epsf_from_cutouts: true # store ePSF table once per exposure (psf store)
 # streaming `sxforce run`: each image is fetched, measured and deleted
 stream_max_images: 0          # images on disk at once; 0 = 2 x workers + fetch_workers
 keep_cache: false             # keep images after measuring them (staged runs keep everything)
+# two-pass prior (P5): pass 2 refits every image with each neighbour held near its pass-1 spectrum
+# (leaving out the image being fitted); reported fluxes keep the LS-SED prior. Pass-1 products get a _pass1 suffix.
+two_pass: false
+keep_sweep_cache: true        # keep the images between passes (EN1 cutouts: ~6 GB); false = fetch them again
+prior2_kernel: 0.5            # pass-1 rows combined per nominal channel, Gaussian sigma in channel widths
+prior2_frac: 0.05             # fractional width added to a pass-1 prior
+prior2_max_weight: 1.0        # a pass-1 prior weighs at most this x the image's own data on the source
+prior2_tables: []             # neighbouring sweeps' prior_pass1.parquet (for this run's margin sources)
 
 # --- tiling -----------------------------------------------------------------
 tile_nside: 256               # HEALPix nested; ~0.23 deg tiles

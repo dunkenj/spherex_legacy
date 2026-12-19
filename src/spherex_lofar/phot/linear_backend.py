@@ -185,7 +185,8 @@ class FitResult:
 
 def fit_linear(data, ivar, templates: list, roi, prior_mu=None, prior_ivar=None, targets=None,
                nonneg="neighbours_only", fit_background=True, solver="auto", unbounded=None,
-               err_mode="local", err_check_n=0, seed=0, bg_mesh=0, bg_origin=(0.0, 0.0)) -> FitResult:
+               err_mode="local", err_check_n=0, seed=0, bg_mesh=0, bg_origin=(0.0, 0.0),
+               extra_mu=None, extra_ivar=None, extra_cap=1.0) -> FitResult:
     """data/ivar: 2D arrays (uJy/pix, 1/uJy^2). roi = (x0, x1, y0, y1) half-open pixel box to fit.
     templates: list of Template (None allowed for sources off the image). targets: indices to report
     (default all). unbounded: indices never bounded under nonneg="neighbours_only" (default: targets).
@@ -193,7 +194,12 @@ def fit_linear(data, ivar, templates: list, roi, prior_mu=None, prior_ivar=None,
     Background (fit_background): one constant over the ROI (bg_mesh=0), or a bilinear surface with
     nodes every bg_mesh pixels on a grid fixed to the image: node k sits at array pixel
     k * bg_mesh - bg_origin (bg_origin = the parent-image coordinates of array pixel (0, 0)), so
-    the background at a source depends on nearby pixels and not on where the ROI boundaries are."""
+    the background at a source depends on nearby pixels and not on where the ROI boundaries are.
+
+    extra_mu/extra_ivar (two-pass prior, products/prior2.py): a second Gaussian prior per source (NaN /
+    0 = none), capped at extra_cap x the source's own data precision in this ROI, multiplied into the
+    prior for the solve. Each *target* is then reported with only prior_mu/prior_ivar (its own extra
+    prior removed by a rank-1 update of the joint posterior), and its chi2 uses that reported flux."""
     x0, x1, y0, y1 = roi
     x0, y0 = max(x0, 0), max(y0, 0)
     x1, y1 = min(x1, data.shape[1]), min(y1, data.shape[0])
@@ -244,7 +250,15 @@ def fit_linear(data, ivar, templates: list, roi, prior_mu=None, prior_ivar=None,
     if prior_ivar is not None:
         prior_full[:nsrc] = prior_ivar
         mu_full[:nsrc] = prior_mu
-    N = (Aw.T @ Aw + sp.diags(prior_full)).tocsc()
+    AtA = Aw.T @ Aw
+    rep_mu = rep_ivp = None
+    if extra_ivar is not None and prior_ivar is not None:
+        from ..products.prior2 import combine
+        dat = np.asarray(AtA.diagonal())[:nsrc]
+        lik = np.minimum(np.nan_to_num(np.asarray(extra_ivar, float)), extra_cap * dat)
+        rep_mu, rep_ivp = mu_full[:nsrc].copy(), prior_full[:nsrc].copy()
+        mu_full[:nsrc], prior_full[:nsrc] = combine(rep_mu, rep_ivp, np.asarray(extra_mu, float), lik)
+    N = (AtA + sp.diags(prior_full)).tocsc()
     r = Aw.T @ dw + prior_full * mu_full
     if nbg > 1:      # weak smoothness prior between adjacent mesh nodes: fixes nodes with no usable pixels
         dnode = N.diagonal()[nsrc:]
@@ -320,6 +334,9 @@ def fit_linear(data, ivar, templates: list, roi, prior_mu=None, prior_ivar=None,
     mcorr = np.full(len(targets), np.nan)
     cidx = np.full(len(targets), -1)
     vfrac = np.full(len(targets), np.nan)
+    out_flux = flux[targets].copy()
+    if rep_ivp is not None:
+        from ..products.prior2 import revert_own_prior
     for k, i in enumerate(targets):
         s, e = Acsc.indptr[i], Acsc.indptr[i + 1]
         if e == s:
@@ -328,8 +345,6 @@ def fit_linear(data, ivar, templates: list, roi, prior_mu=None, prior_ivar=None,
         good = ok[r_i]
         npix[k] = int(good.sum())
         vfrac[k] = a_i[good].sum() / tot[i] if tot[i] > 0 else np.nan
-        if npix[k] > 1:
-            chi[k] = (resid_w[r_i][good] ** 2).sum() / (npix[k] - 1)
         # neighbours = columns sharing a row with N[i]
         nb = N.indices[N.indptr[i]:N.indptr[i + 1]]
         nb = np.union1d(nb, [i])
@@ -343,6 +358,14 @@ def fit_linear(data, ivar, templates: list, roi, prior_mu=None, prior_ivar=None,
                 err[k] = np.sqrt(max(np.linalg.solve(Nloc, e_i)[ii], 0.0))
             except np.linalg.LinAlgError:
                 err[k] = np.sqrt(max(np.linalg.pinv(Nloc)[ii, ii], 0.0))
+        f_rep = flux[i]
+        if rep_ivp is not None and np.isfinite(err[k]):          # report with the target's own prior only
+            fr, er = revert_own_prior(flux[i], err[k], mu_full[i], prior_full[i], rep_mu[i], rep_ivp[i])
+            f_rep, err[k] = float(fr), float(er)
+            out_flux[k] = f_rep
+        if npix[k] > 1:
+            rw = resid_w[r_i] - sw[r_i] * a_i * (f_rep - flux[i])
+            chi[k] = (rw[good] ** 2).sum() / (npix[k] - 1)
         dg = np.sqrt(np.clip(np.diag(Nloc), 1e-300, None))
         C = np.abs(Nloc / np.outer(dg, dg))
         C[ii, ii] = 0
@@ -357,5 +380,5 @@ def fit_linear(data, ivar, templates: list, roi, prior_mu=None, prior_ivar=None,
         blend[k] = np.clip((a_i * m_other).sum() / denom, 0, 1) if denom > 0 else np.nan
     err_check = (float(np.median(err[check_k] / np.sqrt(np.clip(var_check, 1e-300, None))))
                  if len(check_k) else np.nan)
-    return FitResult(flux[targets], err, chi, npix, blend, mcorr, vfrac, float(bg), name, n_bound,
+    return FitResult(out_flux, err, chi, npix, blend, mcorr, vfrac, float(bg), name, n_bound,
                      cidx, err_check)

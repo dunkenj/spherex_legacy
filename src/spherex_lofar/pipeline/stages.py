@@ -27,6 +27,7 @@ from ..imaging.exposure import BadExposure, Exposure
 from ..models.render import PsfCorrection, render_template
 from ..models.seds import ls_sed_prior
 from ..phot.linear_backend import fit_linear
+from ..products import prior2
 from ..products.spectra import MEAS_COLUMNS, TILE_FIT_COLUMNS, collect, write_measurements
 from ..psf import gaia_psf, wings
 
@@ -321,8 +322,14 @@ def psf_qa(cfg, cache, stars, plan_df, n: int):
 _G = {}
 
 
-def _init_worker(cfg):
+def meas_dir(cfg, pass_=1) -> Path:
+    """Per-image measurement directory of a pass (pass 2: the two-pass prior refit)."""
+    return cfg.work / ("meas" if pass_ == 1 else "meas_pass2")
+
+
+def _init_worker(cfg, pass_=1):
     _G["cfg"] = cfg
+    _G["pass"] = pass_
     _G["tiles"] = pd.read_parquet(cfg.work / "tiles.parquet").set_index("tile", drop=False)
     _G["grid"] = TileGrid(cfg.tile_nside, cfg.tile_ra_offset_deg)
     _G["cache"] = Cache(cfg.work, cfg.spherex_release)
@@ -384,7 +391,7 @@ def process_exposure(rec: dict) -> int:
     """Staged `phot`: measure one cached image with its psf_corr record."""
     cfg, cache = _G["cfg"], _G["cache"]
     obs = str(rec["image_id"])
-    if (cfg.work / "meas" / f"{safe_name(obs)}.parquet").exists():
+    if (meas_dir(cfg, _G.get("pass", 1)) / f"{safe_name(obs)}.parquet").exists():
         return 0
     exp = _load_exposure(cfg, cache, rec)
     if exp is None:
@@ -415,7 +422,7 @@ def measure_exposure(cfg, exp, rec, corr, psf_mode) -> int:
     zones = exp.zones_for(np.clip(x, 0, w - 1), np.clip(y, 0, h - 1))
     bg_origin = tuple(float(v) for v in exp.parent_pixels(0.0, 0.0))   # background mesh fixed to the parent image
     xdet, ydet = (np.asarray(v, float) for v in exp.parent_pixels(x, y))   # 0-based parent-detector pixels
-    rows, trecs = [], []
+    rows, trecs, mrows = [], [], []
     owned = sub.owned.to_numpy()
     comp_arr = sub[_COMP_COLS].to_numpy(float)                       # (n, 10): c1_* then c2_*
     tpl_cache = {}                                                   # source -> template, shared by all tiles
@@ -426,6 +433,11 @@ def measure_exposure(cfg, exp, rec, corr, psf_mode) -> int:
         pix_noise = float(np.median(1 / np.sqrt(exp.ivar[good]))) if good.any() else np.inf
         mu_all, _ = ls_sed_prior(sub, float(np.median(exp.epsf.cwave)), 0.0, 1.0)
         whs = np.ceil(wing.radius_for(mu_all, cfg.psf_wing_level * pix_noise)).astype(int)
+    pass_ = _G.get("pass", 1)
+    margin_rows = pass_ == 1 and cfg.two_pass          # pass 1 of a two-pass run: also keep margin-source rows
+    p1m = p1v = None
+    if pass_ == 2:                                      # pass-1 likelihood per source, without this image's rows
+        p1m, p1v = _pass1_likelihood(cfg, sub, exp, x, y, obs)
 
     def template(i):
         t_ = tpl_cache.get(i)
@@ -459,6 +471,11 @@ def measure_exposure(cfg, exp, rec, corr, psf_mode) -> int:
         tcols = [int(np.flatnonzero(sel == i)[0]) for i in np.flatnonzero(tin) if i in selset]
         if not tcols:
             continue
+        mcols = []
+        if margin_rows:                     # margin sources inside the ROI and on the image
+            xs, ys = x[sel], y[sel]
+            mcols = np.flatnonzero(~owned[sel] & (xs >= max(roi[0], 0)) & (xs < min(roi[1], w))
+                                   & (ys >= max(roi[2], 0)) & (ys < min(roi[3], h))).tolist()
         x0, x1, y0, y1 = max(roi[0], 0), min(roi[1], w), max(roi[2], 0), min(roi[3], h)
         good = exp.ivar[y0:y1, x0:x1] > 0
         if good.sum() < 20:
@@ -468,12 +485,28 @@ def measure_exposure(cfg, exp, rec, corr, psf_mode) -> int:
         mu = ivp = None
         if cfg.prior_mode == "ls_sed":
             mu, ivp = ls_sed_prior(sub.iloc[sel], float(exp.epsf.cwave[zc]), cfg.prior_floor_nsigma * noise, cfg.prior_scale)
+        ex_mu = ex_iv = None
+        if p1m is not None and mu is not None:              # pass 2: neighbours held near their pass-1 spectra
+            ex_mu, ex_iv = p1m[sel], prior2.likelihood_ivar(p1m[sel], p1v[sel], cfg.prior2_frac)
         # every owned source in the ROI is unbounded (not just this tile's), so a source's flux does
         # not depend on which tile or sources are being reported
-        res = fit_linear(exp.flux, exp.ivar, tpl, (x0, x1, y0, y1), mu, ivp, tcols, cfg.nonneg, cfg.fit_background,
+        res = fit_linear(exp.flux, exp.ivar, tpl, (x0, x1, y0, y1), mu, ivp, tcols + mcols, cfg.nonneg,
+                         cfg.fit_background,
                          solver=cfg.solver, unbounded=np.flatnonzero(owned[sel]),
                          err_check_n=cfg.err_check_n, seed=int(t.tile) % 2**31,
-                         bg_mesh=cfg.bg_mesh_pix, bg_origin=bg_origin)
+                         bg_mesh=cfg.bg_mesh_pix, bg_origin=bg_origin,
+                         extra_mu=ex_mu, extra_ivar=ex_iv, extra_cap=cfg.prior2_max_weight)
+        nt = len(tcols)
+        if mcols:
+            mc = np.asarray(mcols)
+            fm = res.flux[nt:]
+            okm = np.isfinite(res.err[nt:]) & (fm != 0)            # margin sources held at the bound: no estimate
+            wvm, _, _ = exp.wave_at(x[sel[mc]], y[sel[mc]], cfg.wavelength_source)
+            mrows.append(pd.DataFrame({
+                "src_id": sub.src_id.to_numpy()[sel[mc]], "tile": np.int32(t.tile), "image_id": obs,
+                "wave_um": wvm, "flux_ujy": fm, "err_ujy": res.err[nt:], "prior_ujy": mu[mc] if mu is not None else np.nan,
+                "chi2_red": res.chi2_red[nt:], "valid_frac": res.valid_frac[nt:]})[okm])
+            res = _head(res, nt)
         s = sub.iloc[sel[tcols]]
         wv, bwv, wsrc = exp.wave_at(x[sel[tcols]], y[sel[tcols]], cfg.wavelength_source)
         tc = np.asarray(tcols)
@@ -501,48 +534,91 @@ def measure_exposure(cfg, exp, rec, corr, psf_mode) -> int:
             n_bound=res.n_bound, med_chi2=float(np.nanmedian(res.chi2_red)) if np.isfinite(res.chi2_red).any() else np.nan,
             err_check=res.err_check, noise_ujy_pix=noise))
     if rows:
-        (cfg.work / "meas").mkdir(exist_ok=True)
-        # tile fits first: an existing meas/<image>.parquet marks the image as done on resume
-        write_measurements(pd.DataFrame(trecs)[TILE_FIT_COLUMNS], cfg.work / "meas" / "tile_fits", safe_name(obs))
-        write_measurements(pd.concat(rows, ignore_index=True)[MEAS_COLUMNS], cfg.work / "meas", safe_name(obs))
+        md = meas_dir(cfg, pass_)
+        md.mkdir(exist_ok=True)
+        # tile fits and margin rows first: an existing meas/<image>.parquet marks the image as done on resume
+        write_measurements(pd.DataFrame(trecs)[TILE_FIT_COLUMNS], md / "tile_fits", safe_name(obs))
+        if mrows:               # one row per margin source and image: the tile fit with the smallest error
+            m = pd.concat(mrows, ignore_index=True).sort_values("err_ujy").drop_duplicates("src_id")
+            write_measurements(m.reset_index(drop=True), md / "margin", safe_name(obs))
+        write_measurements(pd.concat(rows, ignore_index=True)[MEAS_COLUMNS], md, safe_name(obs))
     return len(rows)
 
 
-def _phot_done_dir(cfg):
-    return cfg.work / "meas" / ".done"
+def _head(res, n):
+    """A FitResult restricted to its first n targets."""
+    from dataclasses import replace
+    cut = {k: getattr(res, k)[:n] for k in ("flux", "err", "chi2_red", "npix", "blend_frac", "max_corr",
+                                            "valid_frac", "corr_idx")}
+    return replace(res, **cut)
 
 
-def _mark_phot_done(cfg, obs):
-    d = _phot_done_dir(cfg)
+def _pass1_likelihood(cfg, sub, exp, x, y, obs):
+    """Pass-1 (mean, variance) of every model source at its wavelength in this image, leaving out this
+    image's own pass-1 rows (products/prior2.py)."""
+    h, w = exp.shape
+    S = prior2.load_sums(cfg.work, np.unique(sub.tile.to_numpy()), sub.src_id.to_numpy())
+    md, n = meas_dir(cfg, 1), safe_name(obs)
+    own = [pd.read_parquet(f, columns=prior2.ROW_COLUMNS) for f in (md / f"{n}.parquet", md / "margin" / f"{n}.parquet")
+           if f.exists()]
+    if own:
+        fits = pd.read_parquet(md / "tile_fits" / f"{n}.parquet", columns=["image_id", "tile", "noise_ujy_pix", "med_chi2"])
+        prior2.leave_out(S, sub.src_id.to_numpy(), pd.concat(own, ignore_index=True), fits, cfg)
+    wv, _, _ = exp.wave_at(np.clip(x, 0, w - 1), np.clip(y, 0, h - 1), cfg.wavelength_source)
+    return prior2.likelihood_at(S, wv)
+
+
+def _phot_done_dir(cfg, pass_=1):
+    return meas_dir(cfg, pass_) / ".done"
+
+
+def _mark_phot_done(cfg, obs, pass_=None):
+    d = _phot_done_dir(cfg, _G.get("pass", 1) if pass_ is None else pass_)
     d.mkdir(parents=True, exist_ok=True)
     (d / safe_name(obs)).touch()
 
 
-def _phot_is_done(cfg, obs):
+def _phot_is_done(cfg, obs, pass_=1):
     n = safe_name(obs)
-    return (_phot_done_dir(cfg) / n).exists() or (cfg.work / "meas" / f"{n}.parquet").exists()
+    return (_phot_done_dir(cfg, pass_) / n).exists() or (meas_dir(cfg, pass_) / f"{n}.parquet").exists()
 
 
-def phot(cfg, force=False):
+def prior2_stage(cfg, rebuild=False) -> dict | None:
+    """Build prior_pass1.parquet from pass-1 rows. Kept if pass 2 has started (its images must all
+    use the same prior) unless rebuild."""
+    f = cfg.work / "prior_pass1.parquet"
+    started = (_phot_done_dir(cfg, 2).exists() and any(_phot_done_dir(cfg, 2).iterdir())) or \
+        any(meas_dir(cfg, 2).glob("*.parquet"))
+    if f.exists() and started and not rebuild:
+        print(f"prior2: keeping {f.name} (pass 2 has started)")
+        return None
+    info = prior2.build(cfg)
+    print("prior2: " + ", ".join(f"{k} {v}" for k, v in info.items()))
+    return info
+
+
+def phot(cfg, force=False, pass_=1):
     cache = Cache(cfg.work, cfg.spherex_release)
     plan_df = pd.read_parquet(cfg.work / "fetch_plan.parquet")
     recs = [r for r in plan_df.to_dict("records") if cache.has(str(r["image_id"]))]
     ntot = len(recs)
+    if pass_ == 2 and not (cfg.work / "prior_pass1.parquet").exists():
+        prior2_stage(cfg)
     if not force:                                   # resume: skip images already measured
-        recs = [r for r in recs if not _phot_is_done(cfg, str(r["image_id"]))]
-    print(f"photometry on {len(recs)} cached exposures ({ntot - len(recs)} already done)")
+        recs = [r for r in recs if not _phot_is_done(cfg, str(r["image_id"]), pass_)]
+    print(f"photometry (pass {pass_}) on {len(recs)} cached exposures ({ntot - len(recs)} already done)")
     if cfg.workers <= 1:
-        _init_worker(cfg)
+        _init_worker(cfg, pass_)
         n = sum(process_exposure(r) for r in recs)
     else:
-        with ProcessPoolExecutor(cfg.workers, initializer=_init_worker, initargs=(cfg,)) as ex:
+        with ProcessPoolExecutor(cfg.workers, initializer=_init_worker, initargs=(cfg, pass_)) as ex:
             n = sum(ex.map(process_exposure, recs))
     print(f"wrote measurements for {n} (exposure, tile) pairs")
 
 
 # ----------------------------------------------------------------------------- streaming run
-def _init_stream(cfg, stars, ref):
-    _init_worker(cfg)
+def _init_stream(cfg, stars, ref, pass_=1):
+    _init_worker(cfg, pass_)
     _G["stars"], _G["ref"] = stars, ref
 
 
@@ -639,7 +715,7 @@ def _write_json(path: Path, obj: dict):
     tmp.replace(path)
 
 
-def _stream(cfg, cache, recs, warmup, stars, ref, stats, label):
+def _stream(cfg, cache, recs, warmup, stars, ref, stats, label, pass_=1):
     """Fetch -> process -> delete with at most cfg.stream_max_images images on disk.
 
     Fetches run in a thread pool, images are processed by a process pool, and an image's files are
@@ -665,12 +741,14 @@ def _stream(cfg, cache, recs, warmup, stars, ref, stats, label):
         stats["peak_disk_bytes"] = max(stats.get("peak_disk_bytes", 0), cache.disk_bytes())
         stats["peak_images"] = max(stats.get("peak_images", 0), on_disk())
 
+    keep = cfg.keep_cache or (cfg.two_pass and pass_ == 1 and cfg.keep_sweep_cache)
+
     def release(obs):
-        if not cfg.keep_cache:
+        if not keep:
             cache.remove(obs)
 
     with ThreadPoolExecutor(cfg.fetch_workers) as fx, \
-            ProcessPoolExecutor(cfg.workers, initializer=_init_stream, initargs=(cfg, stars, ref)) as px:
+            ProcessPoolExecutor(cfg.workers, initializer=_init_stream, initargs=(cfg, stars, ref, pass_)) as px:
         while pending or fetching or running:
             while pending and on_disk() < cap:
                 rec = pending.popleft()
@@ -749,6 +827,8 @@ def run(cfg, limit=None, images=None, force=False):
         for f in d.glob("*.part*"):
             f.unlink()
     done = [r for r in recs if _phot_is_done(cfg, str(r["image_id"]))]
+    if cfg.two_pass:
+        done = [r for r in done if _phot_is_done(cfg, str(r["image_id"]), 2)]
     if not cfg.keep_cache:                               # leftovers of an interrupted run
         for r in done:
             if cache.cutout_path(str(r["image_id"])).exists():
@@ -780,10 +860,17 @@ def run(cfg, limit=None, images=None, force=False):
             stats["psf_reference"] = f"warm-up ({len(fits_)} images)"
         print("PSF reference:\n" + ref.to_string(index=False, float_format=lambda v: f"{v:.4f}"))
     _stream(cfg, cache, todo, False, stars, ref, stats, "main")
+    if cfg.two_pass:                                     # pass 2: refit with neighbours' pass-1 priors
+        collect_stage(cfg, passes=(1,))
+        stats["prior2"] = prior2_stage(cfg)
+        todo2 = recs if force else [r for r in recs if not _phot_is_done(cfg, str(r["image_id"]), 2)]
+        print(f"run pass 2: {len(todo2)} images to process"
+              f"{' (cached)' if cfg.keep_sweep_cache or cfg.keep_cache else ' (fetched again)'}")
+        _stream(cfg, cache, todo2, False, stars, ref, stats, "pass2", pass_=2)
     stats["wall_s"] = time.perf_counter() - t0
     stats["peak_disk_mb"] = stats.get("peak_disk_bytes", 0) / 1e6
     stats["gb_fetched"] = stats.get("bytes_fetched", 0) / 1e9
-    n_img = max(stats.get("main_images", 0), 1)
+    n_img = max(stats.get("main_images", 0) + stats.get("pass2_images", 0), 1)
     stats["cpu_s_per_image"] = (stats.get("t_psf", 0) + stats.get("t_phot", 0)) / n_img
     stats["wall_s_per_image"] = stats.get("main_wall_s", 0) / n_img
     prev = json.loads((cfg.work / "run_summary.json").read_text()) if (cfg.work / "run_summary.json").exists() else []
@@ -792,7 +879,7 @@ def run(cfg, limit=None, images=None, force=False):
           f"{stats['cpu_s_per_image']:.1f} CPU s/image (PSF {stats.get('t_psf', 0) / n_img:.1f}, phot "
           f"{stats.get('t_phot', 0) / n_img:.1f}); peak disk {stats['peak_disk_mb']:.0f} MB "
           f"({stats.get('peak_images', 0)} images); fetched {stats['gb_fetched']:.2f} GB")
-    collect_stage(cfg)
+    collect_stage(cfg, passes=(2,) if cfg.two_pass else (1,))
 
 
 def _read_psf_json(cfg, obs):
@@ -800,7 +887,14 @@ def _read_psf_json(cfg, obs):
     return json.loads(f.read_text()) if f.exists() else None
 
 
-def collect_stage(cfg):
-    out = collect(cfg)
-    for k, v in out.items():
-        print(f"{k}: {v}")
+def collect_stage(cfg, passes=None):
+    """Products of pass 1 (without two_pass: the products) and, with two_pass, of pass 2 (the
+    products; pass 1's are written with a _pass1 suffix)."""
+    if passes is None:
+        passes = (1, 2) if cfg.two_pass and any(meas_dir(cfg, 2).glob("*.parquet")) else (1,)
+    for p in passes:
+        suffix = "_pass1" if (cfg.two_pass and p == 1) else ""
+        out = collect(cfg, meas_dir(cfg, p), suffix)
+        print(f"-- collect pass {p}" if cfg.two_pass else "-- collect")
+        for k, v in out.items():
+            print(f"{k}: {v}")

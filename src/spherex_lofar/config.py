@@ -34,7 +34,17 @@ class Config:
     mirror_dir: str | None = None     # fetch_backend: mirror -> copy images from this sxforce cache root (<work>/cache)
     # streaming `run`: images are fetched, measured and deleted; at most stream_max_images on disk
     stream_max_images: int = 0        # 0 = 2 x workers + fetch_workers
-    keep_cache: bool = False          # keep images after they are measured (staged runs, two-pass prior)
+    keep_cache: bool = False          # keep images after they are measured (staged runs)
+    # two-pass prior (products/prior2.py): pass 2 refits every image with each neighbour's prior taken
+    # from its pass-1 spectrum (leaving out the image being fitted); the reported source keeps the LS prior
+    two_pass: bool = False
+    keep_sweep_cache: bool = True     # two_pass: keep the images between passes (else pass 2 fetches them again)
+    prior2_kernel: float = 0.5        # pass-1 rows are combined per nominal channel with a Gaussian of this
+                                      # many channel widths (sigma, in ln wavelength)
+    prior2_frac: float = 0.05         # fractional width added in quadrature to a pass-1 prior (SED shape, calibration)
+    prior2_max_weight: float = 1.0    # a pass-1 prior weighs at most this x the source's own data in the image
+    prior2_tables: list[str] = field(default_factory=list)   # other sweeps' prior_pass1.parquet: used for
+                                      # this run's margin sources (better than their partial fits here)
     # tiling
     tile_nside: int = 256
     tile_ra_offset_deg: float = 0.0   # rotate the tiling in RA (moves every tile boundary; tiling tests)

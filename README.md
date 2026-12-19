@@ -17,6 +17,7 @@ sxforce psf     -c my.yaml --qa                # ... plus before/after PNGs in <
 sxforce phot    -c my.yaml                     # forced photometry
 sxforce run     -c my.yaml                     # OR, after prepare + index: streaming fetch -> PSF -> phot -> delete
                                                #   per image, then collect (bounded disk; resumable; --limit/--images)
+sxforce prior2  -c my.yaml                     # two-pass (staged): pass-1 prior table; then `phot --pass 2`, `collect`
 sxforce wings   -c my.yaml --n-images 200      # optional: re-measure the PSF wing table from a finished run
 sxforce coverage -c my.yaml --plot           # are all 6 detectors / 102 channels indexed, fetched and measured?
 sxforce collect -c my.yaml                     # spectra / spectra_binned / exposures .parquet (re-run to change thresholds)
@@ -50,6 +51,18 @@ Calibration and environment (P4):
   the shared fit to neighbours out to ~1-2 arcmin. Sources inside the masks (and those stars) get no
   rows; on EN1 that is 1.8% of owned sources, and neighbours outside the masks then fit like isolated
   sources, so BRIGHTSTAR is a conservative environment flag.
+
+Two-pass prior (P5, `two_pass: true`): `run` measures every image (pass 1), writes the pass-1 products
+with a `_pass1` suffix and `prior_pass1.parquet` (each source's pass-1 rows, with the LS prior's pull
+removed, combined per nominal channel), then refits every image (pass 2, `meas_pass2/`). In pass 2 each
+source's neighbours are held near their pass-1 spectra (leaving out the image being fitted; width
+`prior2_frac`, weight capped at `prior2_max_weight` x the image's own data on the source), while the
+reported source keeps only the LS-SED prior (rank-1 update of the joint posterior; chi2 uses the reported
+flux). Rows therefore stay single-image measurements, and blends are broken by what the other images
+say about the neighbours. Images are kept between passes (`keep_sweep_cache`) or fetched again. Margin
+sources get pass-1 rows from this sweep (`meas/margin/`), or from neighbouring sweeps' tables
+(`prior2_tables`). On EN1: errors of blended rows (max_corr 0.5-0.8) x0.86, scatter of blended sources
+x0.87, isolated sources unchanged (ratio 0.9999), about twice the photometry time.
 
 Outputs (in `<workdir>`):
 - `spectra.parquet`: one row per (owned source, image) with `info_frac >= info_frac_min`: `src_id, tile, image_id,

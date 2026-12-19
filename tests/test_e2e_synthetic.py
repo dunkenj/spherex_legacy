@@ -24,14 +24,14 @@ def _wcs():
     return w
 
 
-def make_exposure(psf, os_):
+def make_exposure(psf, os_, seed=3, nb_sep_pix=3.0):
     """Synthetic cutout MEF (HDUList), its WCS and the true sources {id: (ra, dec, flux)}."""
-    rng = np.random.default_rng(3)
+    rng = np.random.default_rng(seed)
     w = _wcs()
     cd = w.pixel_scale_matrix * 3600
     # sources: 3 targets, one close neighbour (non-target)
     true = {"t1": (150.01, 2.01, 200.0), "t2": (149.99, 1.995, 100.0), "t3": (150.003, 1.985, 60.0),
-            "nb": (150.01 + 3 * PIX / 3600 / np.cos(np.deg2rad(2)), 2.01, 150.0)}   # 3 pix: genuinely blended
+            "nb": (150.01 + nb_sep_pix * PIX / 3600 / np.cos(np.deg2rad(2)), 2.01, 150.0)}   # 3 pix: genuinely blended
     sigma = 2.0   # uJy / pixel
     img = np.zeros((NPIX, NPIX))
     for ra, dec, f in true.values():
