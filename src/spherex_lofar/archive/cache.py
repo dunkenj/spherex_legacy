@@ -29,7 +29,7 @@ class Cache:
             (self.root / sub).mkdir(parents=True, exist_ok=True)
         # One connection shared by the fetch thread pool: allow cross-thread use and
         # serialise every access with a lock (sqlite3 objects are not thread-safe).
-        self.db = sqlite3.connect(self.root / "manifest.sqlite", check_same_thread=False)
+        self.db = sqlite3.connect(self.root / "manifest.sqlite", check_same_thread=False, timeout=60)
         self._lock = threading.RLock()
         self.db.executescript("""
         CREATE TABLE IF NOT EXISTS files(
@@ -77,6 +77,30 @@ class Cache:
             self.db.execute("INSERT OR REPLACE INTO queries VALUES(?,?,?,?,?)",
                             (chunk, self.release, collection, nrows, time.time()))
             self.db.commit()
+
+    def remove(self, key: str):
+        """Delete an image's cutout and ePSF files (streaming run); the manifest marks it 'deleted'."""
+        n = 0
+        for p in (self.cutout_path(key), self.psf_path(key)):
+            if p.exists():
+                n += p.stat().st_size
+                p.unlink()
+        with self._lock:
+            self.db.execute("UPDATE files SET status='deleted' WHERE key=? AND kind='cutout'", (key,))
+            self.db.commit()
+        return n
+
+    def disk_bytes(self) -> int:
+        """Bytes of image files (cutouts + ePSF tables) currently on disk."""
+        n = 0
+        for d in (self.root / self.release / "cutouts", self.root / self.release / "psf"):
+            with os.scandir(d) as it:
+                for e in it:
+                    try:                                  # fetch threads rename / delete files meanwhile
+                        n += e.stat().st_size
+                    except FileNotFoundError:
+                        pass
+        return n
 
     def total_bytes(self) -> int:
         with self._lock:

@@ -7,7 +7,7 @@ columns, NOT from header keywords (IRSA reported a header error describing the z
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -20,6 +20,7 @@ class EpsfTable:
     cwave: np.ndarray        # micron
     cband: np.ndarray        # micron
     ovsmp: int = 5
+    _kernels: dict = field(default_factory=dict, repr=False, compare=False)
 
     @classmethod
     def from_hdu(cls, hdu) -> "EpsfTable":
@@ -38,6 +39,15 @@ class EpsfTable:
         y = np.atleast_1d(y_parent)[:, None]
         d2 = (x - self.xcenter[None]) ** 2 + (y - self.ycenter[None]) ** 2
         return d2.argmin(axis=1)
+
+    def kernel(self, zone: int):
+        """Unit-sum ePSF of a zone with cached spline coefficients (models.render.PsfKernel)."""
+        k = self._kernels.get(int(zone))
+        if k is None:
+            from ..models.render import PsfKernel
+            k = PsfKernel(self.stamp(zone))
+            self._kernels[int(zone)] = k
+        return k
 
     def stamp(self, zone: int, normalise: bool = True) -> np.ndarray:
         s = self.epsf[zone].copy()

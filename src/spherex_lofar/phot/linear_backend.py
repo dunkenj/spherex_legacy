@@ -126,6 +126,47 @@ def solve_bounded(N, r, bounded, solver="auto", max_iter=100, full_solve=None):
     return x, max_iter, False, name
 
 
+def _bg_mesh_basis(x0, x1, y0, y1, S, origin):
+    """Bilinear hat functions on nodes at array pixel k * S - origin, for the ROI pixels (row-major)."""
+    yy, xx = np.mgrid[y0:y1, x0:x1]
+    u = (xx.ravel() + origin[0]) / S
+    v = (yy.ravel() + origin[1]) / S
+    iu, iv_ = np.floor(u).astype(int), np.floor(v).astype(int)
+    fu, fv = u - iu, v - iv_
+    ku0, kv0 = iu.min(), iv_.min()
+    nu = iu.max() - ku0 + 2
+    pix = np.arange(len(u))
+    rows, cols, vals = [], [], []
+    for du, wu in ((0, 1 - fu), (1, fu)):
+        for dv, wv in ((0, 1 - fv), (1, fv)):
+            rows.append(pix)
+            cols.append((iv_ - kv0 + dv) * nu + (iu - ku0 + du))
+            vals.append(wu * wv)
+    B = sp.csr_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))))
+    used = np.flatnonzero(np.asarray(B.sum(axis=0)).ravel() > 0)
+    return B[:, used].tocsr(), np.c_[used % nu, used // nu]
+
+
+BG_SMOOTH = 1e-3   # weight of the mesh smoothness prior, relative to a typical node's data weight
+
+
+def _mesh_laplacian(nodes):
+    """Graph Laplacian over 4-connected mesh nodes ((n, 2) integer grid positions)."""
+    key = {tuple(v): k for k, v in enumerate(map(tuple, nodes))}
+    ii, jj = [], []
+    for k, (a, b) in enumerate(map(tuple, nodes)):
+        for nb in ((a + 1, b), (a, b + 1)):
+            m = key.get(nb)
+            if m is not None:
+                ii.append(k); jj.append(m)
+    n = len(nodes)
+    if not ii:
+        return sp.csr_matrix((n, n))
+    Adj = sp.csr_matrix((np.ones(len(ii)), (ii, jj)), shape=(n, n))
+    Adj = Adj + Adj.T
+    return (sp.diags(np.asarray(Adj.sum(axis=1)).ravel()) - Adj).tocsr()
+
+
 @dataclass
 class FitResult:
     flux: np.ndarray
@@ -144,10 +185,15 @@ class FitResult:
 
 def fit_linear(data, ivar, templates: list, roi, prior_mu=None, prior_ivar=None, targets=None,
                nonneg="neighbours_only", fit_background=True, solver="auto", unbounded=None,
-               err_mode="local", err_check_n=0, seed=0) -> FitResult:
+               err_mode="local", err_check_n=0, seed=0, bg_mesh=0, bg_origin=(0.0, 0.0)) -> FitResult:
     """data/ivar: 2D arrays (uJy/pix, 1/uJy^2). roi = (x0, x1, y0, y1) half-open pixel box to fit.
     templates: list of Template (None allowed for sources off the image). targets: indices to report
-    (default all). unbounded: indices never bounded under nonneg="neighbours_only" (default: targets)."""
+    (default all). unbounded: indices never bounded under nonneg="neighbours_only" (default: targets).
+
+    Background (fit_background): one constant over the ROI (bg_mesh=0), or a bilinear surface with
+    nodes every bg_mesh pixels on a grid fixed to the image: node k sits at array pixel
+    k * bg_mesh - bg_origin (bg_origin = the parent-image coordinates of array pixel (0, 0)), so
+    the background at a source depends on nearby pixels and not on where the ROI boundaries are."""
     x0, x1, y0, y1 = roi
     x0, y0 = max(x0, 0), max(y0, 0)
     x1, y1 = min(x1, data.shape[1]), min(y1, data.shape[0])
@@ -180,10 +226,17 @@ def fit_linear(data, ivar, templates: list, roi, prior_mu=None, prior_ivar=None,
     ok = iv > 0
     sw = np.sqrt(iv)
 
-    ncol = nsrc + (1 if fit_background else 0)
+    if not fit_background:
+        Bg = sp.csr_matrix((W * H, 0))
+    elif bg_mesh and bg_mesh > 0:
+        Bg, bg_nodes = _bg_mesh_basis(x0, x1, y0, y1, float(bg_mesh), bg_origin)
+    else:
+        Bg = sp.csr_matrix(np.ones((W * H, 1)))
+    nbg = Bg.shape[1]
+    ncol = nsrc + nbg
     Aw = sp.diags(sw) @ A
-    if fit_background:
-        Aw = sp.hstack([Aw, sp.csr_matrix(sw[:, None])], format="csr")
+    if nbg:
+        Aw = sp.hstack([Aw, sp.diags(sw) @ Bg], format="csr")
     dw = sw * d
     # normal equations  N x = r
     prior_full = np.zeros(ncol)
@@ -193,6 +246,11 @@ def fit_linear(data, ivar, templates: list, roi, prior_mu=None, prior_ivar=None,
         mu_full[:nsrc] = prior_mu
     N = (Aw.T @ Aw + sp.diags(prior_full)).tocsc()
     r = Aw.T @ dw + prior_full * mu_full
+    if nbg > 1:      # weak smoothness prior between adjacent mesh nodes: fixes nodes with no usable pixels
+        dnode = N.diagonal()[nsrc:]
+        lam = BG_SMOOTH * float(np.median(dnode[dnode > 0])) if (dnode > 0).any() else 1.0
+        Lap = _mesh_laplacian(bg_nodes)
+        N = (N + sp.block_diag([sp.csr_matrix((nsrc, nsrc)), lam * Lap])).tocsc()
     dead = np.flatnonzero(N.diagonal() <= 0)             # no pixels and no prior: pin at 0
     if len(dead):
         N = (N + sp.csc_matrix((np.ones(len(dead)), (dead, dead)), shape=N.shape)).tocsc()
@@ -231,7 +289,8 @@ def fit_linear(data, ivar, templates: list, roi, prior_mu=None, prior_ivar=None,
         name = "trf_fallback"
     x = np.where(bounded & (x < 0), 0.0, x)
     flux = x[:nsrc]
-    bg = x[nsrc] if fit_background else 0.0
+    bgpix = Bg @ x[nsrc:] if nbg else np.zeros(W * H)          # background per ROI pixel
+    bg = float(np.average(bgpix, weights=iv)) if nbg and iv.sum() > 0 else 0.0
     n_bound = int((bounded & (x <= 0)).sum())
 
     def exact_var(idx):
@@ -250,7 +309,7 @@ def fit_linear(data, ivar, templates: list, roi, prior_mu=None, prior_ivar=None,
         var_check = exact_var(targets[check_k])
 
     # diagnostics per target
-    model = A @ flux + bg
+    model = A @ flux + bgpix
     resid_w = (d - model) * sw
     N = N.tocsr()
     Acsc = A.tocsc()
@@ -293,7 +352,7 @@ def fit_linear(data, ivar, templates: list, roi, prior_mu=None, prior_ivar=None,
             cidx[k] = int(nb[jj]) if nb[jj] < nsrc else -1    # -1: the background term
         else:
             mcorr[k] = 0.0
-        m_other = model[r_i] - bg - a_i * flux[i]
+        m_other = model[r_i] - bgpix[r_i] - a_i * flux[i]
         denom = (a_i * (m_other + a_i * flux[i])).sum()
         blend[k] = np.clip((a_i * m_other).sum() / denom, 0, 1) if denom > 0 else np.nan
     err_check = (float(np.median(err[check_k] / np.sqrt(np.clip(var_check, 1e-300, None))))

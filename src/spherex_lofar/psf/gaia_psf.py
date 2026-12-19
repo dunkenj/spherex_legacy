@@ -87,7 +87,7 @@ def fit_star_stamps(exp, ss: StarSet, corr: PsfCorrection, cfg) -> dict:
     out["model"] = np.zeros((n, N, N))     # flux * template (no background)
     out["r"] = np.zeros((n, N, N))         # pixel distance from the star
     for k in range(n):
-        t = render_template(exp.epsf.stamp(ss.zones[k]), exp.epsf.ovsmp, ss.x[k], ss.y[k], POINT,
+        t = render_template(exp.epsf.kernel(ss.zones[k]), exp.epsf.ovsmp, ss.x[k], ss.y[k], POINT,
                             exp.cd_arcsec, hs=hs, corr=corr)
         sl = (slice(t.iy0, t.iy0 + N), slice(t.ix0, t.ix0 + N))
         d, wt, T = exp.flux[sl], exp.ivar[sl], t.stamp
@@ -248,3 +248,80 @@ def reference_corrections(df: pd.DataFrame, good: np.ndarray, min_ref: int = 3) 
         sub = g[gb == b]
         out.loc[band == b] = summarise(sub) if len(sub) >= min_ref else glob
     return out
+
+
+# ----------------------------------------------------------------------------- streaming reference
+# A streaming run decides each image's correction as it is processed, so the per-band statistics
+# that poor_fit_reasons / too_few_star_corrections take from the whole population come instead from
+# a reference table: built from a warm-up sample of the run's images, or supplied (psf_reference).
+# Bands are detectors when known (each detector's cutouts sit at one median ePSF wavelength),
+# otherwise band_of(wave_um).
+
+REF_COLUMNS = ["key", "n", "wave_um", "lns_med", "lns_sig", "dx_med", "dy_med"]
+GLOBAL_KEY = "all"
+
+
+def band_key(detector, wave_um) -> str:
+    try:
+        d = float(detector)
+        if np.isfinite(d):
+            return f"D{int(d)}"
+    except (TypeError, ValueError):
+        pass
+    return f"w{float(band_of(wave_um)):.2f}"
+
+
+def reference_from_fits(df: pd.DataFrame, cfg) -> pd.DataFrame:
+    """Reference table (REF_COLUMNS) from per-exposure fits: rows with detector, wave_um,
+    chi2_before, chi2_after, scale, dx, dy and optionally psf_status. Only clean fits are used
+    (status in GOOD_FIT_STATUSES, or missing, and no poor-fit flag within the population)."""
+    pop = df[["chi2_before", "chi2_after", "scale", "dx", "dy", "wave_um"]].astype(float)
+    fitted = np.isfinite(pop.chi2_before.to_numpy())
+    status = df["psf_status"].fillna("fit") if "psf_status" in df else pd.Series("fit", index=df.index)
+    reasons = poor_fit_reasons(pop, cfg)
+    good = fitted & status.isin(GOOD_FIT_STATUSES).to_numpy() & (reasons == "").to_numpy()
+    det = df["detector"] if "detector" in df else pd.Series(np.nan, index=df.index)
+    keys = pd.Series([band_key(d, w) for d, w in zip(det, pop.wave_um)], index=df.index)
+    g = pop[good].assign(key=keys[good], lns=np.log(pop.scale[good]))
+
+    def summ(s, key):
+        med = float(np.median(s.lns))
+        return dict(key=key, n=len(s), wave_um=float(np.median(s.wave_um)), lns_med=med,
+                    lns_sig=float(1.4826 * np.median(np.abs(s.lns - med))),
+                    dx_med=float(np.median(s.dx)), dy_med=float(np.median(s.dy)))
+    rows = [summ(s, k) for k, s in g.groupby("key")]
+    if len(g):
+        rows.append(summ(g, GLOBAL_KEY))
+    return pd.DataFrame(rows, columns=REF_COLUMNS)
+
+
+def reference_row(ref: pd.DataFrame, key: str, min_ref: int = 3) -> dict | None:
+    """The reference for a band; the global row if the band has fewer than min_ref fits."""
+    r = ref[ref.key == key]
+    if len(r) and int(r.n.iloc[0]) >= min_ref:
+        return r.iloc[0].to_dict()
+    r = ref[ref.key == GLOBAL_KEY]
+    return r.iloc[0].to_dict() if len(r) and int(r.n.iloc[0]) >= min_ref else None
+
+
+def reference_correction(row: dict | None) -> PsfCorrection:
+    if row is None:
+        return PsfCorrection()
+    return PsfCorrection(float(np.exp(row["lns_med"])), float(row["dx_med"]), float(row["dy_med"]))
+
+
+def poor_fit_reason(fit: dict, row: dict | None, cfg) -> str:
+    """poor_fit_reasons for one fit (keys chi2_before, chi2_after, scale, dx, dy), with the band
+    median and robust sigma of ln(scale) taken from a reference row."""
+    if not np.isfinite(fit["chi2_before"]):
+        return ""
+    out = []
+    if fit["chi2_after"] > (1.0 + cfg.psf_retry_chi2_tol) * fit["chi2_before"]:
+        out.append("chi2_worse")
+    if row is not None:
+        lim = max(cfg.psf_retry_nsigma * row["lns_sig"], cfg.psf_retry_min_dlnscale)
+        if abs(np.log(fit["scale"]) - row["lns_med"]) > lim:
+            out.append("scale_outlier")
+    if np.hypot(fit["dx"], fit["dy"]) > cfg.psf_retry_max_shift_pix:
+        out.append("shift_outlier")
+    return ",".join(out)

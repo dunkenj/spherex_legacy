@@ -1,8 +1,10 @@
 # Plan: deblended SPHEREx photometry for all LS sources in a sweep
 
 Status (2026-12-19): revised proposal with the decisions in section 7 folded in. P0 (Sersic
-renderer fix), P1 (direct solver) and P2 (sweep-only, catalogue-agnostic products) are implemented
-and have passed their gates; results in section 6. Everything from P3 on is still to do.
+renderer fix), P1 (direct solver), P2 (sweep-only, catalogue-agnostic products) and P3 (streaming
+run, per-image catalogue reads, faster rendering, plus a tiling-independent background mesh found
+necessary by the P3 tiling gate) are implemented and have passed their gates; results in section 6.
+Everything from P4 on is still to do.
 
 ## 1. Goal and approach
 
@@ -222,27 +224,39 @@ Approach:
 21. **Spatial variation of the PSF and astrometry** across images up to 3.5 deg: a low-order
     polynomial (or per-zone-group) scale and shift fitted to the Gaia stars, with the current
     single-parameter fit as the fallback.
-22. **Background:** one constant per tile ROI after zodi subtraction; optional plane per ROI with
-    its significance logged.
+22. **Background** (changed in P3): a bilinear mesh, nodes every `bg_mesh_pix` = 16 pixels (98")
+    on a grid fixed to the parent image, fitted jointly with the sources in each ROI, with a weak
+    smoothness prior between adjacent nodes (1e-3 of a node's data weight) for nodes without usable
+    pixels. One constant per ROI (`bg_mesh_pix: 0`) is kept as an option but is biased: the
+    zodi-subtracted images have background structure at ~0.1 x pixel noise on tile scales, so a
+    constant made fluxes depend on the tile boundaries (47% of rows moved > 0.1 sigma under a
+    shifted tiling; the shift tracked the change in the fitted constant, r = -0.97) and pushed fluxes
+    low against LS z by 0.15-0.45 sigma at all magnitudes. The mesh costs +0.3% in errors.
 23. **Tile-boundary dependence:** gate in P3 (shifted tilings and split sub-areas agree within
-    0.1 sigma).
+    0.1 sigma). Result with the mesh: median 0.006 sigma, 1.9% of rows > 0.1 sigma for a shifted
+    tiling; 0.24% for a split sweep, confined to ~60" of the split line (margin sources there are
+    held at >= 0 while owned sources are not).
 24. **Output volume:** the `exposures` table normalises per-image fields; the `info_frac` cut
     bounds the row count; the binned product is ~2 GB for a full sweep.
 
 ## 5. Resource estimate for a full sweep (~29 deg^2 at Dec ~55, ~1.7M sources)
 
-These are extrapolated from EN1 measurements; P3 measures per-image throughput on the EN1 subset to
-check them.
+Updated after P3 from the streaming EN1 run (570 images, 6.78M (source, exposure) rows, 4 workers):
+photometry 0.43 ms per (source, exposure) row including margin sources and setup; PSF refinement
+0.8 s per image; fetch 5.5 MB/s from IRSA with 4 fetch threads, which kept up with 4 workers.
 
 | Item | Estimate |
 |---|---|
-| Images touching the sweep (incl. margin) | ~1,700 |
-| Download (cutouts + ePSF) | ~45 GB + ~6 GB |
-| Peak local disk, single pass (pass 2 with `keep_sweep_cache`) | < 1 GB (~50 GB) |
-| (exposure, tile) fits | ~150k |
-| CPU now / after solver fix / after rendering optimisation | ~800 h / ~70 h / ~25 h |
-| Wall clock, 8 workers (one sweep per M1 Pro) | ~3-4 h, or download-limited below ~5 MB/s |
+| Images touching the sweep (incl. margin) | ~1,700 (mostly full images, `full_download_fraction`) |
+| Download (images + ePSF) | ~45 GB + ~6 GB, + ~5% for the PSF warm-up refetch (90 images) |
+| Peak local disk, single pass (pass 2 with `keep_sweep_cache`) | ~12 x 70 MB = 0.85 GB for full images with the default `stream_max_images` (EN1 cutouts: 175 MB); set 2 x workers for more margin (~50 GB) |
+| (source, exposure) rows | ~1.7M x ~270 = ~4.6e8 |
+| CPU before P1 / after P1 / measured after P3 | ~800 h / ~70 h / ~55 h (0.43 ms per row) |
+| Wall clock, 8 workers (one sweep per M1 Pro) | ~7 h, CPU-bound (download ~2.6 h at 5.5 MB/s) |
 | Outputs | ~2 GB binned + per-exposure rows depending on `info_frac_min` |
+
+`collect` reads all per-exposure rows into memory (3.5 GB peak for EN1's 6.8M rows); a full sweep
+(~4.6e8 rows) needs a streaming collect (per-source partitions or pyarrow dataset scans). Not done in P3.
 
 ## 6. Phases and validation gates (all on the EN1 sweep subset)
 
@@ -259,7 +273,7 @@ Test data: `sweep_subset_0p5deg2.fits` (LS DR8 north, RA 242.18-243.40, Dec 54.2
 | P0 ✅ | Sersic renderer fix + `template_total`. **Result** (2 tiles, 247 sources): bright DEV drop rate 0.63% -> 0.13% (remaining 3 have chi2_red 11-147: image defects); DEV fluxes -9% (old bias); template_total 0.985-0.999 | DEV/EXP drop rate in those tiles ≈ 0; old/new flux ratio matches the old template totals; template_total within 0.98-1.00 except sources with real light outside the stamp |
 | P1 ✅ | CHOLMOD/SuperLU solver, BVLS `neighbours_only`, fallback, residual check, exact target errors. **Result** (real 6,778-unknown tile): errors = dense inverse to 1e-15; CHOLMOD = SuperLU to 1e-14 sigma; `nonneg=all` = old trf to 7e-5 sigma; fit 19.2 s -> 0.12 s (CHOLMOD, 160x) / 0.32 s (SuperLU, 60x); old local-error approximation = exact to 1e-4. Jacobi scaling added after the full run's CHOLMOD near-singular warnings (true cond 3e11 -> 95; target fluxes unchanged to 1e-14 sigma). **Full EN1 rerun** (563 images, 4 workers): ~30 min, previously ~7 h; after SED cuts, bright-source drop rate 0.21% -> 0.009% and spike rate 0.065% -> 0 | per tile: unconstrained fluxes equal a dense reference solve to 1e-6; BVLS satisfies KKT; ≥ 50x faster than `lsq_linear`; approx/exact error ratio in [0.95, 1.05] |
 | P2 ✅ | Sweep-only `prepare` (owned/margin, release column maps, photsys rule); all owned sources reported; `info_frac`, prior mean, flags; `exposures` table; binned product; LoTSS/target code and config removed. **Result** (EN1 subset, 24,521 owned + 5,666 margin sources, 20 tiles, 570 images of which 481 contain owned sources; 4 workers, ~70 min; 13 s/image after rendering each template once per image): 6.78 M rows, 6.47 M with info_frac >= 0.5 for 24,519 sources; binned product for 24,428. Flux independent of the reported set (unit test: identical to machine precision). **info_frac_min = 0.5** kept: it retains 95-98% of rows at every z mag (14-24) and every source keeps rows; at 0.9 faint sources (z > 21) would keep only 17-27%. Scatter about the running median / err, relative to the 0.889 expected for pure noise with this estimator: 0.92 at z > 20 (errors ~8% conservative), 1.0 at z 18-19, 1.23 at z < 17 (bright-source errors too small: model error, mostly stars); rows with info_frac 0.5-0.7 scatter at 0.69 of expected (flux pulled toward the prior). Quality flags remove 14.1% of kept rows (LOW_VALID 8.7%, HIGH_CHI2 5.0%, IMG_BAD 3.1% from 250 of 6,234 (image, tile) fits; overlapping). Outlier gate measured independently of the OUTLIER flag (other quality flags only): >5 sigma drops 0.017%, spikes 0.003% (all sources); bright (median S/N >= 10) 0.11% / 0.04%, concentrated in PSF-type sources (0.16% vs 0.03-0.08% for DEV/EXP/COMP); the OUTLIER flag removes these. LoTSS-matched subset (1,403 associated downstream by position; same mapping as before) bright drop rate 0.022% (P1: 0.021%) | whole subset rerun: a source's flux is identical whether 1 or all sources are reported; `info_frac_min` calibrated (kept fraction vs z mag; scatter about running median ≈ errors); spectral outlier rate in kept rows < 0.1% |
-| P3 | Streaming `run` stage with bounded cache; per-image catalogue reads; rendering speed-ups | peak disk < 1 GB; killed and resumed run gives identical output; the west and east pseudo-sweeps together report every owned source exactly once, with fluxes within 0.1 sigma of the unsplit run (also for a shifted tiling); measured s/image used to update section 5 |
+| P3 ✅ | Streaming `run` stage with bounded cache; per-image catalogue reads; rendering speed-ups; **background mesh** (item 22). **Result**: point sources rendered as a separable cubic B-spline (two small matrix products, ePSF spline coefficients cached per zone): render 4x faster, image 8.5 s -> 5.5 s; equal to spline interpolation of the zero-continued ePSF to 1e-7 (differs from the old map_coordinates edge handling by < 3e-4 of the peak; fluxes 3e-4 sigma median). PSF retry/fill decided per image against a per-detector reference (warm-up of 15 images per detector, or `psf_reference`). Workers read only the model rows in tiles overlapping each image (model sorted by tile). **Real streaming EN1 run** (IRSA, 571 images): 18.8 min wall (staged P2: fetch + psf + ~70 min phot), 1.7 s/image wall, 5.9 CPU s/image (PSF 0.8, phot 5.1), **peak disk 175 MB** (12 images), 6.29 GB fetched, 1 archive error (the known HTTP 422 image), no files left. **Kill/resume** (60 images, killed in the warm-up and in the main loop): output identical (meas, tile fits, PSF records, products). **Split** (W/E at RA 242.80, 80 images): every owned source reported exactly once; median 4e-5 sigma, 0.24% of rows > 0.1 sigma (6.5% within 30" of the split, < 0.07% beyond 120"). **Shifted tiling** (rotated 0.2 deg in RA): with one constant background per ROI median 0.09 sigma, 47% > 0.1 sigma (failed; caused by the background, see item 22); with the mesh median 0.006 sigma, 1.9% > 0.1 sigma, p99 0.15 sigma. Full-run products vs P2: median offset from LS z at 0.9 um -0.2 -> ~0 sigma for z > 21 (-0.65 -> -0.43 sigma at z 16-19: open, possibly ePSF normalisation); quality-flagged rows 14.1% -> 11.2% (IMG_BAD 3.1% -> 0.03%, OUTLIER 1.5% -> 0.26%); >5 sigma drops/spikes before flags 0.135/0.356% -> 0.072/0.128% | peak disk < 1 GB; killed and resumed run gives identical output; the west and east pseudo-sweeps together report every owned source exactly once, with fluxes within 0.1 sigma of the unsplit run (also for a shifted tiling); measured s/image used to update section 5 |
 | P4 | Spatially varying PSF correction; flux-dependent stamps for bright stars; SGA/shred flags | Gaia-star flux repeatability flat across detector position; residual chi2 near bright stars reduced |
 | P5 (next upgrade) | Two-pass prior; `keep_sweep_cache` / re-stream; margin-source pass-1 table | pass-2 scatter about the running median reduced for blended sources (max_corr > 0.5) without biasing isolated sources (median pass-2/pass-1 ratio within 1%); emission features (e.g. 3.3 um PAH) preserved in the bright-galaxy examples |
 | P6 (optional) | S3/HTTP range-read backend (ePSF zones only) | bytes per image reduced; same outputs |

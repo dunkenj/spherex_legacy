@@ -23,14 +23,19 @@ min_version: "7.0"            # EPSF layout (see PSF tutorial); DR1/QR3 are >= 7
 index_chunk_nside: 32         # HEALPix chunk (~1.8 deg) for archive queries
 
 # --- fetching / cache -------------------------------------------------------
-fetch_backend: irsa_cutout    # irsa_cutout | full | s3 (s3 not implemented yet)
+fetch_backend: irsa_cutout    # irsa_cutout | full | mirror (copy from mirror_dir) | s3 (not implemented yet)
+# mirror_dir: other_work/cache  # fetch_backend: mirror -> another sxforce cache (pre-staged data, tests)
 full_download_fraction: 0.5   # fetch whole file if cutout box >= this fraction of image
 fetch_workers: 4
 fetch_pause_s: 0.2
 strip_epsf_from_cutouts: true # store ePSF table once per exposure (psf store)
+# streaming `sxforce run`: each image is fetched, measured and deleted
+stream_max_images: 0          # images on disk at once; 0 = 2 x workers + fetch_workers
+keep_cache: false             # keep images after measuring them (staged runs keep everything)
 
 # --- tiling -----------------------------------------------------------------
 tile_nside: 256               # HEALPix nested; ~0.23 deg tiles
+tile_ra_offset_deg: 0.0       # rotate the tiling in RA (tests that results do not depend on tile boundaries)
 margin_arcsec: 60
 
 # --- imaging ----------------------------------------------------------------
@@ -48,13 +53,18 @@ psf_min_stars: 8
 psf_max_stars: 100            # use only the brightest unsaturated stars per exposure (0 = no limit); main speed knob
 psf_stamp_halfsize_pix: 5     # star stamp half-size for the PSF fit
 psf_qa_n: 6                   # exposures (spread in wavelength) shown by `sxforce psf --qa`
+# `sxforce run` judges each image's PSF fit (retry / band-average fill) against a per-detector reference:
+psf_reference: null           # a psf_reference.parquet (written by `psf` or a previous `run`); null = warm-up
+psf_warmup_per_detector: 15   # warm-up sample (PSF fit only, fetched again for photometry)
 
 # --- photometry (linear solver) ---------------------------------------------
 stamp_halfsize_pix: 7
 point_like_r_arcsec: 1.0      # LS sources with r_eff below this are treated as PSF
 nonneg: neighbours_only         # all | neighbours_only (reported sources unbounded, neighbours >= 0) | none
 solver: auto                    # auto: CHOLMOD (scikit-sparse) if installed, else SuperLU
-fit_background: true          # constant background per exposure per tile
+fit_background: true
+bg_mesh_pix: 16               # background: bilinear mesh, nodes every 16 pix fixed to the parent image, fitted with
+                              # the sources (local, tiling-independent); 0 = one constant per tile ROI (biased)
 prior_mode: ls_sed            # ls_sed | none
 prior_scale: 5.0              # sigma = max(scale*|mu|, floor)
 prior_floor_nsigma: 5.0       # floor = this * median per-pixel noise

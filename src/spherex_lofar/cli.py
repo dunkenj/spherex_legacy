@@ -18,7 +18,7 @@ STEPS = ["prepare", "index", "plan", "fetch", "psf", "phot", "collect"]
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="sxforce", description=__doc__)
-    ap.add_argument("command", choices=STEPS + ["collections", "coverage", "run-all"])
+    ap.add_argument("command", choices=STEPS + ["run", "collections", "coverage", "run-all"])
     ap.add_argument("-c", "--config", default="config/example.yaml")
     ap.add_argument("--show-columns", action="store_true", help="index: print raw archive columns")
     ap.add_argument("--qa", action="store_true", help="psf: also write before/after PSF QA PNGs (work/psf_qa)")
@@ -26,6 +26,8 @@ def main(argv=None):
     ap.add_argument("--qa-n", type=int, default=None, help="psf: number of exposures in QA (default psf_qa_n)")
     ap.add_argument("--plot", action="store_true", help="coverage: also write <workdir>/coverage.png")
     ap.add_argument("--force", action="store_true", help="psf: recompute corrections even if up to date; phot: redo images already measured")
+    ap.add_argument("--limit", type=int, default=None, help="run: only this many images (evenly spaced; tests)")
+    ap.add_argument("--images", default=None, help="run: file with image_ids to process (one per line)")
     a = ap.parse_args(argv)
     cfg = Config.from_yaml(a.config)
     if a.command == "collections":
@@ -36,7 +38,7 @@ def main(argv=None):
         from .products.coverage import report
         print(report(cfg, plot=a.plot))
         return
-    todo = STEPS if a.command == "run-all" else [a.command]
+    todo = STEPS if a.command == "run-all" else [a.command]   # run-all: staged; `run`: streaming
     for s in todo:
         print(f"== {s}")
         if s == "index":
@@ -45,6 +47,9 @@ def main(argv=None):
             stages.psf(cfg, qa=a.qa, qa_only=a.qa_only, qa_n=a.qa_n, force=a.force)
         elif s == "phot":
             stages.phot(cfg, force=a.force)
+        elif s == "run":
+            ims = [x.strip() for x in open(a.images) if x.strip()] if a.images else None
+            stages.run(cfg, limit=a.limit, images=ims, force=a.force)
         elif s == "collect":
             stages.collect_stage(cfg)
         else:

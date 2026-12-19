@@ -60,7 +60,8 @@ parallel on a cluster. Scaling plan: `PLAN_sweeps.md`.
 ## Verify against real data (known assumptions)
 1. SIA2/ObsCore column names in `archive/index.py` (use `sxforce index --show-columns`).
 2. FLAGS bit meanings (config `ignore_flag_bits`; currently any set bit masks the pixel).
-3. Whether IMAGE retains zodiacal light (assumed yes; ZODI subtracted; plus per-tile constant background).
+3. Whether IMAGE retains zodiacal light (assumed yes; ZODI subtracted; plus a fitted background: a bilinear
+   mesh with nodes every `bg_mesh_pix` pixels fixed to the parent image, see PLAN_sweeps.md item 22).
 4. ePSF normalisation (assumed unit sum over 33x33) and that its peak is at the stamp centre.
 5. LS shape-angle convention vs images (`ls_shape_flip_sign`); `shape_r` taken as major-axis half-light radius.
 6. Cutout `size` units/limits; `CRPIX1A/2A` convention (per IRSA PSF tutorial: x_parent = 1 + x_cut - CRPIX1A).

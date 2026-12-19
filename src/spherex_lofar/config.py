@@ -31,8 +31,13 @@ class Config:
     fetch_workers: int = 4
     fetch_pause_s: float = 0.2
     strip_epsf_from_cutouts: bool = True
+    mirror_dir: str | None = None     # fetch_backend: mirror -> copy images from this sxforce cache root (<work>/cache)
+    # streaming `run`: images are fetched, measured and deleted; at most stream_max_images on disk
+    stream_max_images: int = 0        # 0 = 2 x workers + fetch_workers
+    keep_cache: bool = False          # keep images after they are measured (staged runs, two-pass prior)
     # tiling
     tile_nside: int = 256
+    tile_ra_offset_deg: float = 0.0   # rotate the tiling in RA (moves every tile boundary; tiling tests)
     margin_arcsec: float = 60.0
     # imaging
     subtract_zodi: bool = True
@@ -56,12 +61,18 @@ class Config:
     psf_retry_min_dlnscale: float = 0.1  # ... and > this (floor; ~10% in scale)
     psf_retry_max_shift_pix: float = 0.25  # poor if centroid shift exceeds this
     psf_fill_too_few: bool = True      # exposures with < psf_min_stars stars get the band-average correction
+    # streaming `run`: band statistics for the retry/fill decisions come from a reference table, from
+    # this file (e.g. another run's psf_reference.parquet) or else built from a warm-up sample
+    psf_reference: str | None = None
+    psf_warmup_per_detector: int = 15
     # photometry
     stamp_halfsize_pix: int = 7
     point_like_r_arcsec: float = 1.0
     nonneg: bool | str = "neighbours_only"   # all | neighbours_only (targets unbounded) | none; true=all
     solver: str = "auto"                     # auto (CHOLMOD if scikit-sparse, else SuperLU) | cholmod | superlu
     fit_background: bool = True
+    bg_mesh_pix: int = 16             # background: bilinear mesh with this node spacing (pixels), fixed to the
+                                      # parent image, fitted jointly per ROI (tiling-independent); 0 = one constant per ROI
     prior_mode: str = "ls_sed"
     prior_scale: float = 5.0
     prior_floor_nsigma: float = 5.0

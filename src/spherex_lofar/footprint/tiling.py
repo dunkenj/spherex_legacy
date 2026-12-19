@@ -14,21 +14,34 @@ def _xyz(ra, dec):
 
 
 class TileGrid:
-    def __init__(self, nside: int):
+    """Nested HEALPix tiles, optionally rotated in RA by ra_offset_deg (tile boundaries move; used to
+    test that results do not depend on where the boundaries fall)."""
+    def __init__(self, nside: int, ra_offset_deg: float = 0.0):
         self.nside = nside
+        self.off = float(ra_offset_deg)
         self.hp = HEALPix(nside=nside, order="nested", frame=ICRS())
 
+    def _to(self, ra):
+        return (np.asarray(ra) + self.off) % 360.0
+
+    def _from(self, lon):
+        return (lon.to_value(u.deg) - self.off) % 360.0
+
+    def tiles_in_cone(self, ra, dec, radius_deg):
+        """Tiles overlapping a cone (deg)."""
+        return np.asarray(self.hp.cone_search_lonlat(self._to(ra) * u.deg, dec * u.deg, radius_deg * u.deg))
+
     def tile_of(self, ra, dec):
-        return np.asarray(self.hp.lonlat_to_healpix(np.asarray(ra) * u.deg, np.asarray(dec) * u.deg))
+        return np.asarray(self.hp.lonlat_to_healpix(self._to(ra) * u.deg, np.asarray(dec) * u.deg))
 
     def centers(self, ids):
         lon, lat = self.hp.healpix_to_lonlat(np.asarray(ids))
-        return lon.to_value(u.deg), lat.to_value(u.deg)
+        return self._from(lon), lat.to_value(u.deg)
 
     def corners(self, ids):
         """(n,4) arrays of corner ra, dec in deg."""
         lon, lat = self.hp.boundaries_lonlat(np.asarray(ids), 1)
-        return lon.to_value(u.deg), lat.to_value(u.deg)
+        return self._from(lon), lat.to_value(u.deg)
 
     def radius_deg(self, ids):
         """Circumradius of each tile about its centre."""

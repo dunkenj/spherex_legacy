@@ -1,15 +1,18 @@
 """Pipeline stages. Each stage reads/writes under <workdir> and is resumable.
 
-prepare -> index -> plan -> fetch -> psf -> phot -> collect
+prepare -> index -> plan -> fetch -> psf -> phot -> collect   (staged: every image kept on disk)
+prepare -> index -> run                                       (streaming: fetch, PSF, phot, delete per image)
 """
 from __future__ import annotations
 
 import json
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 
 from ..archive.cache import Cache, safe_name
 from ..archive.fetch import fetch_all
@@ -27,6 +30,9 @@ from ..products.spectra import MEAS_COLUMNS, TILE_FIT_COLUMNS, collect, write_me
 from ..psf import gaia_psf
 
 
+MODEL_ROW_GROUP = 20_000
+
+
 # ----------------------------------------------------------------------------- prepare
 def prepare(cfg):
     """Model catalogue for the run: owned sources (model_catalog inside owned_box) are measured and
@@ -35,7 +41,7 @@ def prepare(cfg):
     work = cfg.work
     work.mkdir(parents=True, exist_ok=True)
     model = build_model(cfg.model_catalog, cfg.ls_release, cfg.owned_box, cfg.margin_catalogs, cfg.photsys)
-    grid = TileGrid(cfg.tile_nside)
+    grid = TileGrid(cfg.tile_nside, cfg.tile_ra_offset_deg)
     model["tile"] = grid.tile_of(model.ra.values, model.dec.values)
     own = model[model.owned]
     if own.empty:
@@ -49,8 +55,8 @@ def prepare(cfg):
     d, _ = SourceIndex(cra, cdec).tree.query(_unit_xyz(model.ra.values, model.dec.values))
     near = 2 * np.rad2deg(np.arcsin(np.clip(d / 2, 0, 1))) <= pad
     n_far = int((~near & ~model.owned).sum())
-    model = model[near | model.owned].reset_index(drop=True)
-    model.to_parquet(work / "model.parquet")
+    model = model[near | model.owned].sort_values(["tile", "src_id"], kind="stable").reset_index(drop=True)
+    model.to_parquet(work / "model.parquet", row_group_size=MODEL_ROW_GROUP)   # sorted by tile: per-image reads
     tiles.to_parquet(work / "tiles.parquet")
     print(f"model sources: {len(model)} ({int(model.owned.sum())} owned, {int((~model.owned).sum())} margin; "
           f"{n_far} distant margin sources dropped)  tiles: {len(tiles)}")
@@ -275,6 +281,8 @@ def psf(cfg, qa=False, qa_only=False, qa_n=None, force=False):
         df["psf_status"] = df["psf_status"].fillna(pd.Series(status, index=df.index)) if "psf_status" in df else status
         df.to_csv(cfg.work / "psf_corr_summary.csv", index=False)
         print(f"summary: {cfg.work / 'psf_corr_summary.csv'} ({len(df)} exposures)")
+        ref = gaia_psf.reference_from_fits(df, cfg)            # reusable by streaming runs (psf_reference)
+        ref.to_parquet(cfg.work / "psf_reference.parquet")
     if qa or qa_only:
         psf_qa(cfg, cache, stars, plan_df, qa_n or cfg.psf_qa_n)
 
@@ -313,12 +321,50 @@ _G = {}
 
 def _init_worker(cfg):
     _G["cfg"] = cfg
-    _G["model"] = pd.read_parquet(cfg.work / "model.parquet")
-    _G["tiles"] = pd.read_parquet(cfg.work / "tiles.parquet")
-    _G["grid"] = TileGrid(cfg.tile_nside)
-    m = _G["model"]
-    _G["sidx"] = SourceIndex(m.ra.values, m.dec.values)
+    _G["tiles"] = pd.read_parquet(cfg.work / "tiles.parquet").set_index("tile", drop=False)
+    _G["grid"] = TileGrid(cfg.tile_nside, cfg.tile_ra_offset_deg)
     _G["cache"] = Cache(cfg.work, cfg.spherex_release)
+
+
+def _image_model(cfg, grid, exp):
+    """Model sources near an image: only the catalogue rows in tiles overlapping the image are read
+    (model.parquet is sorted by tile, so the reads skip row groups), then a cone cut."""
+    h, w = exp.shape
+    xc, yc = (w - 1) / 2, (h - 1) / 2
+    rra, rdec = exp.wcs.all_pix2world([[xc, yc], [0, 0], [w - 1, h - 1]], 0).T
+    rad = max(np.hypot((rra[1:] - rra[0]) * np.cos(np.deg2rad(rdec[0])), rdec[1:] - rdec[0])) + 0.02
+    tids = [int(t) for t in grid.tiles_in_cone(float(rra[0]), float(rdec[0]), float(rad))]
+    m = pq.read_table(cfg.work / "model.parquet", filters=[("tile", "in", tids)]).to_pandas()
+    if m.empty:
+        return m
+    near = SourceIndex(m.ra.values, m.dec.values).cone(rra[0], rdec[0], rad)
+    return m.iloc[np.sort(near)].reset_index(drop=True)
+
+
+def _corr_from_json(cfg, j: dict | None):
+    """(PsfCorrection, psf_mode) from a psf_corr record."""
+    if j is None or cfg.psf_mode != "gaia_refined":
+        return PsfCorrection(), "pipeline"
+    if j.get("psf_status") == "band_average":                        # too few stars: band average
+        if cfg.psf_fill_too_few and j["scale"] > 0:
+            return PsfCorrection(j["scale"], j["dx"], j["dy"]), "band_average"
+    elif j.get("n_stars", 0) >= cfg.psf_min_stars and j["scale"] > 0:
+        return PsfCorrection(j["scale"], j["dx"], j["dy"]), "gaia_refined"
+    return PsfCorrection(), "pipeline"
+
+
+def _load_exposure(cfg, cache, rec):
+    """Exposure, or None for a bad image (logged in skipped_exposures.tsv)."""
+    obs = str(rec["image_id"])
+    if not np.isfinite(rec["mjd"]):
+        raise ValueError(f"{obs}: no MJD in index (needed for proper-motion propagation)")
+    try:
+        return Exposure.load(cache.cutout_path(obs), cache.psf_path(obs), obs, rec["mjd"], cfg.subtract_zodi,
+                             cfg.ignore_flag_bits, cfg.skip_bad_astrometry)
+    except BadExposure as e:
+        with open(cfg.work / "skipped_exposures.tsv", "a") as f:
+            f.write(f"{obs}\t{e}\n")
+        return None
 
 
 _COMP_COLS = ["c1_n", "c1_r", "c1_e1", "c1_e2", "c1_w", "c2_n", "c2_r", "c2_e1", "c2_e2", "c2_w"]
@@ -330,44 +376,37 @@ def _components(row):
 
 
 def process_exposure(rec: dict) -> int:
-    cfg, model, tiles, grid, sidx, cache = (_G[k] for k in ("cfg", "model", "tiles", "grid", "sidx", "cache"))
+    """Staged `phot`: measure one cached image with its psf_corr record."""
+    cfg, cache = _G["cfg"], _G["cache"]
     obs = str(rec["image_id"])
-    out = cfg.work / "meas" / f"{safe_name(obs)}.parquet"
-    if out.exists():
+    if (cfg.work / "meas" / f"{safe_name(obs)}.parquet").exists():
         return 0
-    if not np.isfinite(rec["mjd"]):
-        raise ValueError(f"{obs}: no MJD in index (needed for proper-motion propagation)")
-    try:
-        exp = Exposure.load(cache.cutout_path(obs), cache.psf_path(obs), obs, rec["mjd"], cfg.subtract_zodi,
-                            cfg.ignore_flag_bits, cfg.skip_bad_astrometry)
-    except BadExposure as e:
-        with open(cfg.work / "skipped_exposures.tsv", "a") as f:
-            f.write(f"{obs}\t{e}\n")
-        return 0
-    cf = cfg.work / "psf_corr" / f"{safe_name(obs)}.json"
-    corr, psf_mode = PsfCorrection(), "pipeline"
-    if cf.exists() and cfg.psf_mode == "gaia_refined":
-        j = json.loads(cf.read_text())
-        if j.get("psf_status") == "band_average":                        # too few stars: band average
-            if cfg.psf_fill_too_few and j["scale"] > 0:
-                corr, psf_mode = PsfCorrection(j["scale"], j["dx"], j["dy"]), "band_average"
-        elif j.get("n_stars", 0) >= cfg.psf_min_stars and j["scale"] > 0:
-            corr, psf_mode = PsfCorrection(j["scale"], j["dx"], j["dy"]), "gaia_refined"
-    h, w = exp.shape
-    # model sources near this image
-    xc, yc = (w - 1) / 2, (h - 1) / 2
-    rra, rdec = exp.wcs.all_pix2world([[xc, yc], [0, 0], [w - 1, h - 1]], 0).T
-    rad = max(np.hypot((rra[1:] - rra[0]) * np.cos(np.deg2rad(rdec[0])), rdec[1:] - rdec[0])) + 0.02
-    near = sidx.cone(rra[0], rdec[0], rad)
-    if len(near) == 0:
+    exp = _load_exposure(cfg, cache, rec)
+    if exp is None:
         _mark_phot_done(cfg, obs)
         return 0
-    sub = model.iloc[near].reset_index(drop=True)
+    cf = cfg.work / "psf_corr" / f"{safe_name(obs)}.json"
+    corr, psf_mode = _corr_from_json(cfg, json.loads(cf.read_text()) if cf.exists() else None)
+    n = measure_exposure(cfg, exp, rec, corr, psf_mode)
+    _mark_phot_done(cfg, obs)
+    return n
+
+
+def measure_exposure(cfg, exp, rec, corr, psf_mode) -> int:
+    """Fit every owned tile the image overlaps; write meas/<image>.parquet and its tile-fit records.
+    Returns the number of (image, tile) fits."""
+    tiles, grid = _G["tiles"], _G["grid"]
+    obs = str(rec["image_id"])
+    h, w = exp.shape
+    sub = _image_model(cfg, grid, exp)
+    if sub.empty:
+        return 0
     ra, dec = propagate(sub.ra, sub.dec, sub.pmra, sub.pmdec, sub.ref_epoch, exp.mjd)
     x, y = exp.world_to_pix(ra, dec)
     hs = cfg.stamp_halfsize_pix
     marg = int(np.ceil(cfg.margin_arcsec / exp.pix_arcsec))
     zones = exp.zones_for(np.clip(x, 0, w - 1), np.clip(y, 0, h - 1))
+    bg_origin = tuple(float(v) for v in exp.parent_pixels(0.0, 0.0))   # background mesh fixed to the parent image
     rows, trecs = [], []
     owned = sub.owned.to_numpy()
     comp_arr = sub[_COMP_COLS].to_numpy(float)                       # (n, 10): c1_* then c2_*
@@ -377,12 +416,15 @@ def process_exposure(rec: dict) -> int:
         t_ = tpl_cache.get(i)
         if t_ is None:
             c = comp_arr[i]
-            t_ = render_template(exp.epsf.stamp(zones[i]), exp.epsf.ovsmp, x[i], y[i], [tuple(c[:5]), tuple(c[5:])],
+            t_ = render_template(exp.epsf.kernel(zones[i]), exp.epsf.ovsmp, x[i], y[i], [tuple(c[:5]), tuple(c[5:])],
                                  exp.cd_arcsec, hs, cfg.point_like_r_arcsec, corr, cfg.ls_shape_flip_sign)
             tpl_cache[i] = t_
         return t_
 
-    for t in tiles.itertuples():
+    for tid in np.unique(sub.tile.to_numpy()[owned]):
+        if tid not in tiles.index:
+            continue
+        t = tiles.loc[tid]
         tsub = sub[(sub.tile == t.tile) & sub.owned]
         if tsub.empty:
             continue
@@ -413,7 +455,8 @@ def process_exposure(rec: dict) -> int:
         # not depend on which tile or sources are being reported
         res = fit_linear(exp.flux, exp.ivar, tpl, (x0, x1, y0, y1), mu, ivp, tcols, cfg.nonneg, cfg.fit_background,
                          solver=cfg.solver, unbounded=np.flatnonzero(owned[sel]),
-                         err_check_n=cfg.err_check_n, seed=int(t.tile) % 2**31)
+                         err_check_n=cfg.err_check_n, seed=int(t.tile) % 2**31,
+                         bg_mesh=cfg.bg_mesh_pix, bg_origin=bg_origin)
         s = sub.iloc[sel[tcols]]
         wv, bwv, wsrc = exp.wave_at(x[sel[tcols]], y[sel[tcols]], cfg.wavelength_source)
         tc = np.asarray(tcols)
@@ -441,9 +484,9 @@ def process_exposure(rec: dict) -> int:
             err_check=res.err_check, noise_ujy_pix=noise))
     if rows:
         (cfg.work / "meas").mkdir(exist_ok=True)
-        write_measurements(pd.concat(rows, ignore_index=True)[MEAS_COLUMNS], cfg.work / "meas", safe_name(obs))
+        # tile fits first: an existing meas/<image>.parquet marks the image as done on resume
         write_measurements(pd.DataFrame(trecs)[TILE_FIT_COLUMNS], cfg.work / "meas" / "tile_fits", safe_name(obs))
-    _mark_phot_done(cfg, obs)
+        write_measurements(pd.concat(rows, ignore_index=True)[MEAS_COLUMNS], cfg.work / "meas", safe_name(obs))
     return len(rows)
 
 
@@ -477,6 +520,266 @@ def phot(cfg, force=False):
         with ProcessPoolExecutor(cfg.workers, initializer=_init_worker, initargs=(cfg,)) as ex:
             n = sum(ex.map(process_exposure, recs))
     print(f"wrote measurements for {n} (exposure, tile) pairs")
+
+
+# ----------------------------------------------------------------------------- streaming run
+def _init_stream(cfg, stars, ref):
+    _init_worker(cfg)
+    _G["stars"], _G["ref"] = stars, ref
+
+
+def _psf_record_current(cfg, j: dict | None) -> bool:
+    return j is not None and j.get("max_stars") == cfg.psf_max_stars and j.get("stamp_hs") == cfg.psf_stamp_halfsize_pix
+
+
+def _psf_first_fit(cfg, exp, rec, stars) -> dict:
+    """Unjudged correction fit for one image (psf_corr record with final=False)."""
+    obs = str(rec["image_id"])
+    res = gaia_psf.refine(exp, stars, cfg)
+    c = res.pop("corr")
+    out = {**res, "image_id": obs, "obs_id": rec.get("obs_id"), "detector": rec.get("detector"),
+           "scale": c.scale, "dx": c.dx, "dy": c.dy, "max_stars": cfg.psf_max_stars,
+           "stamp_hs": cfg.psf_stamp_halfsize_pix, "final": False}
+    out["psf_status"] = "fit" if np.isfinite(out["chi2_before"]) else "too_few_stars"
+    return out
+
+
+def _psf_finalise(cfg, exp, j: dict, stars, ref) -> dict:
+    """Retry/fill decision for one image against the reference table (as the staged retry and fill
+    passes do against the whole population): too few stars -> band average; poor fit -> refit from
+    the band average and keep the best of refit, band average and pipeline ePSF."""
+    key = gaia_psf.band_key(j.get("detector"), j["wave_um"])
+    row = gaia_psf.reference_row(ref, key)
+    refc = gaia_psf.reference_correction(row)
+    j = {**j, "final": True, "ref_key": key if row is not None else None,
+         "ref_scale": refc.scale, "ref_dx": refc.dx, "ref_dy": refc.dy}
+    if not np.isfinite(j["chi2_before"]):
+        if cfg.psf_fill_too_few and row is not None:
+            j.update(scale=refc.scale, dx=refc.dx, dy=refc.dy, psf_status="band_average", ref_n=int(row["n"]))
+        return j
+    reason = gaia_psf.poor_fit_reason(j, row, cfg)
+    if not reason or not cfg.psf_retry or row is None:
+        j["retry_reason"] = reason
+        return j
+    res = gaia_psf.refine(exp, stars, cfg, start=refc, alternatives=(refc,))
+    c = res.pop("corr")
+    chi2_ref = res.pop("chi2_alt")[0]
+    retry = {"chi2_before": res["chi2_before"], "chi2_after": res["chi2_after"], "scale": c.scale, "dx": c.dx, "dy": c.dy}
+    still = gaia_psf.poor_fit_reason(retry, row, cfg)
+    j.update(retried=True, retry_reason=reason, retry_still_poor=still, first_scale=j["scale"], first_dx=j["dx"],
+             first_dy=j["dy"], first_chi2_after=j["chi2_after"], chi2_ref=chi2_ref,
+             retry_scale=c.scale, retry_dx=c.dx, retry_dy=c.dy, retry_chi2_after=res["chi2_after"])
+    if not still:
+        j.update(scale=c.scale, dx=c.dx, dy=c.dy, chi2_after=res["chi2_after"], psf_status="retry_ok")
+        return j
+    pick = gaia_psf.choose_after_retry(res["chi2_after"], chi2_ref, j["chi2_before"])
+    if pick == "retry":
+        j.update(scale=c.scale, dx=c.dx, dy=c.dy, chi2_after=res["chi2_after"], psf_status="retry_best")
+    elif pick == "ref":
+        j.update(scale=refc.scale, dx=refc.dx, dy=refc.dy, chi2_after=chi2_ref, psf_status="fallback_ref")
+    else:
+        j.update(scale=1.0, dx=0.0, dy=0.0, chi2_after=j["chi2_before"], psf_status="fallback_pipeline")
+    return j
+
+
+def stream_one(task: dict) -> dict:
+    """One image of a streaming run: PSF correction (first fit; judged against the reference unless
+    this is a warm-up image), then photometry. The main process deletes the image afterwards."""
+    import time
+    cfg, cache, stars, ref = _G["cfg"], _G["cache"], _G["stars"], _G["ref"]
+    rec, warm = task["rec"], task["warmup"]
+    obs = str(rec["image_id"])
+    t0 = time.perf_counter()
+    exp = _load_exposure(cfg, cache, rec)
+    if exp is None:
+        if not warm:
+            _mark_phot_done(cfg, obs)
+        return {"image_id": obs, "n_fits": 0, "skipped": True}
+    corr, psf_mode = PsfCorrection(), "pipeline"
+    if cfg.psf_mode == "gaia_refined":
+        cf = cfg.work / "psf_corr" / f"{safe_name(obs)}.json"
+        j = json.loads(cf.read_text()) if cf.exists() else None
+        if not _psf_record_current(cfg, j):
+            j = _psf_first_fit(cfg, exp, rec, stars)
+            _write_json(cf, j)
+        if warm:
+            return {"image_id": obs, "n_fits": 0, "t_psf": time.perf_counter() - t0}
+        if not j.get("final", True):                    # records from the staged `psf` stage are final
+            j = _psf_finalise(cfg, exp, j, stars, ref)
+            _write_json(cf, j)
+        corr, psf_mode = _corr_from_json(cfg, j)
+    t1 = time.perf_counter()
+    n = measure_exposure(cfg, exp, rec, corr, psf_mode)
+    _mark_phot_done(cfg, obs)
+    return {"image_id": obs, "n_fits": n, "t_psf": t1 - t0, "t_phot": time.perf_counter() - t1}
+
+
+def _write_json(path: Path, obj: dict):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.part")
+    tmp.write_text(json.dumps(obj))
+    tmp.replace(path)
+
+
+def _stream(cfg, cache, recs, warmup, stars, ref, stats, label):
+    """Fetch -> process -> delete with at most cfg.stream_max_images images on disk.
+
+    Fetches run in a thread pool, images are processed by a process pool, and an image's files are
+    deleted (unless keep_cache) as soon as it is processed. Failed fetches and failed images are
+    logged and left not-done, so a later run retries them."""
+    import time
+    from collections import deque
+    from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+    from ..archive.fetch import get_backend
+
+    backend = get_backend(cfg, cache)
+    cap = cfg.stream_max_images or (2 * cfg.workers + cfg.fetch_workers)
+    pending = deque(recs)
+    fetching, running = {}, {}
+    n_done = n_err = 0
+    t0 = time.perf_counter()
+    log = cfg.work / "run_errors.tsv"
+
+    def on_disk():
+        return len(fetching) + len(running)
+
+    def note_disk():
+        stats["peak_disk_bytes"] = max(stats.get("peak_disk_bytes", 0), cache.disk_bytes())
+        stats["peak_images"] = max(stats.get("peak_images", 0), on_disk())
+
+    def release(obs):
+        if not cfg.keep_cache:
+            cache.remove(obs)
+
+    with ThreadPoolExecutor(cfg.fetch_workers) as fx, \
+            ProcessPoolExecutor(cfg.workers, initializer=_init_stream, initargs=(cfg, stars, ref)) as px:
+        while pending or fetching or running:
+            while pending and on_disk() < cap:
+                rec = pending.popleft()
+                row = SimpleNamespace(**{**rec, **({"mode": "full"} if cfg.fetch_backend == "full" else {})})
+                fetching[fx.submit(backend.fetch_one, row)] = rec
+            note_disk()
+            done, _ = wait(list(fetching) + list(running), return_when=FIRST_COMPLETED)
+            for fut in done:
+                if fut in fetching:
+                    rec = fetching.pop(fut)
+                    r = fut.result()
+                    stats["bytes_fetched"] = stats.get("bytes_fetched", 0) + int(r.get("nbytes", 0))
+                    if str(r["status"]).startswith("error"):
+                        n_err += 1
+                        with open(log, "a") as f:
+                            f.write(f"{label}\tfetch\t{rec['image_id']}\t{r['status']}\n")
+                        continue
+                    running[px.submit(stream_one, {"rec": rec, "warmup": warmup})] = rec
+                    note_disk()
+                else:
+                    rec = running.pop(fut)
+                    obs = str(rec["image_id"])
+                    try:
+                        r = fut.result()
+                        stats["n_fits"] = stats.get("n_fits", 0) + r.get("n_fits", 0)
+                        for k in ("t_psf", "t_phot"):
+                            stats[k] = stats.get(k, 0.0) + r.get(k, 0.0)
+                        n_done += 1
+                    except Exception as e:                    # keep going; retried on the next run
+                        n_err += 1
+                        with open(log, "a") as f:
+                            f.write(f"{label}\tprocess\t{obs}\t{type(e).__name__}: {e}\n")
+                    release(obs)
+                    if n_done % 25 == 0 and n_done:
+                        el = time.perf_counter() - t0
+                        print(f"  {label}: {n_done}/{len(recs)} images, {el / 60:.1f} min "
+                              f"({el / n_done:.1f} s/image), fetched {stats.get('bytes_fetched', 0) / 1e9:.2f} GB, "
+                              f"peak disk {stats.get('peak_disk_bytes', 0) / 1e6:.0f} MB", flush=True)
+    stats[f"{label}_wall_s"] = time.perf_counter() - t0
+    stats[f"{label}_images"] = n_done
+    stats[f"{label}_errors"] = n_err
+    print(f"  {label}: {n_done} images processed, {n_err} errors, {stats[f'{label}_wall_s'] / 60:.1f} min")
+
+
+def _warmup_sample(recs, n_per):
+    """Deterministic warm-up images: n_per per detector, evenly spaced in image_id order."""
+    df = pd.DataFrame(recs)
+    det = df["detector"] if "detector" in df else pd.Series(np.nan, index=df.index)
+    out = []
+    for _, g in df.assign(_d=det.astype(str)).sort_values("image_id").groupby("_d"):
+        k = np.unique(np.linspace(0, len(g) - 1, min(n_per, len(g))).round().astype(int))
+        out.extend(g.iloc[k].drop(columns="_d").to_dict("records"))
+    return out
+
+
+def run(cfg, limit=None, images=None, force=False):
+    """Streaming run: for each image, fetch -> PSF correction -> photometry -> delete; then collect.
+
+    Needs `prepare` (and an exposure index; `plan` is run if there is no fetch plan). PSF retry/fill
+    decisions are made per image against a reference table: cfg.psf_reference, or an existing
+    <work>/psf_reference.parquet, or one built from a warm-up sample (psf_warmup_per_detector images
+    per detector, PSF-fitted first and fetched again later unless keep_cache). Resumable: images
+    with a .done marker are skipped, PSF records are reused."""
+    import time
+    t0 = time.perf_counter()
+    cache = Cache(cfg.work, cfg.spherex_release)
+    if not (cfg.work / "fetch_plan.parquet").exists():
+        plan(cfg)
+    plan_df = pd.read_parquet(cfg.work / "fetch_plan.parquet").sort_values("image_id").reset_index(drop=True)
+    if images is not None:
+        plan_df = plan_df[plan_df.image_id.astype(str).isin(set(map(str, images)))]
+    if limit:
+        plan_df = plan_df.iloc[np.unique(np.linspace(0, len(plan_df) - 1, min(limit, len(plan_df))).round().astype(int))]
+    recs = plan_df.to_dict("records")
+    for d in (cache.cutout_path("x").parent, cache.psf_path("x").parent):   # partial downloads of a killed run
+        for f in d.glob("*.part*"):
+            f.unlink()
+    done = [r for r in recs if _phot_is_done(cfg, str(r["image_id"]))]
+    if not cfg.keep_cache:                               # leftovers of an interrupted run
+        for r in done:
+            if cache.cutout_path(str(r["image_id"])).exists():
+                cache.remove(str(r["image_id"]))
+    todo = recs if force else [r for r in recs if not _phot_is_done(cfg, str(r["image_id"]))]
+    print(f"run: {len(recs)} images in plan, {len(recs) - len(todo)} already done, {len(todo)} to process; "
+          f"at most {cfg.stream_max_images or 2 * cfg.workers + cfg.fetch_workers} on disk"
+          f"{' (keep_cache)' if cfg.keep_cache else ''}")
+    stats = {"images_in_plan": len(recs), "todo": len(todo)}
+    stars, ref = None, None
+    if cfg.psf_mode == "gaia_refined":
+        stars = _psf_stars(cfg, cache)
+        ref_path = cfg.work / "psf_reference.parquet"
+        if cfg.psf_reference:
+            ref = pd.read_parquet(cfg.psf_reference)
+            ref.to_parquet(ref_path)
+            stats["psf_reference"] = str(cfg.psf_reference)
+        elif ref_path.exists():
+            ref = pd.read_parquet(ref_path)
+            stats["psf_reference"] = "existing"
+        else:
+            warm = _warmup_sample(recs, cfg.psf_warmup_per_detector)
+            need = [r for r in warm if not _psf_record_current(cfg, _read_psf_json(cfg, r["image_id"]))]
+            print(f"PSF reference: warm-up on {len(warm)} images ({len(need)} to fit)")
+            _stream(cfg, cache, need, True, stars, None, stats, "warmup")
+            fits_ = [j for j in (_read_psf_json(cfg, r["image_id"]) for r in warm) if j is not None]
+            ref = gaia_psf.reference_from_fits(pd.DataFrame(fits_), cfg)
+            ref.to_parquet(ref_path)
+            stats["psf_reference"] = f"warm-up ({len(fits_)} images)"
+        print("PSF reference:\n" + ref.to_string(index=False, float_format=lambda v: f"{v:.4f}"))
+    _stream(cfg, cache, todo, False, stars, ref, stats, "main")
+    stats["wall_s"] = time.perf_counter() - t0
+    stats["peak_disk_mb"] = stats.get("peak_disk_bytes", 0) / 1e6
+    stats["gb_fetched"] = stats.get("bytes_fetched", 0) / 1e9
+    n_img = max(stats.get("main_images", 0), 1)
+    stats["cpu_s_per_image"] = (stats.get("t_psf", 0) + stats.get("t_phot", 0)) / n_img
+    stats["wall_s_per_image"] = stats.get("main_wall_s", 0) / n_img
+    prev = json.loads((cfg.work / "run_summary.json").read_text()) if (cfg.work / "run_summary.json").exists() else []
+    _write_json(cfg.work / "run_summary.json", prev + [stats])
+    print(f"run: {stats['main_images'] if 'main_images' in stats else 0} images in {stats['wall_s'] / 60:.1f} min; "
+          f"{stats['cpu_s_per_image']:.1f} CPU s/image (PSF {stats.get('t_psf', 0) / n_img:.1f}, phot "
+          f"{stats.get('t_phot', 0) / n_img:.1f}); peak disk {stats['peak_disk_mb']:.0f} MB "
+          f"({stats.get('peak_images', 0)} images); fetched {stats['gb_fetched']:.2f} GB")
+    collect_stage(cfg)
+
+
+def _read_psf_json(cfg, obs):
+    f = cfg.work / "psf_corr" / f"{safe_name(str(obs))}.json"
+    return json.loads(f.read_text()) if f.exists() else None
 
 
 def collect_stage(cfg):

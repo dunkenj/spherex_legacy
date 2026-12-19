@@ -6,8 +6,10 @@ VERIFY: units/limits of `size` and behaviour for non-square requests against the
 """
 from __future__ import annotations
 
+import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import requests
 from astropy.io import fits
@@ -37,7 +39,7 @@ class HttpBackend:
     def fetch_one(self, row) -> dict:
         key = str(row.image_id)
         if self.cache.has(key):
-            return {"image_id": key, "status": "cached"}
+            return {"image_id": key, "status": "cached", "nbytes": 0}
         url = row.access_url
         if row.mode == "cutout":
             url = f"{url}?center={row.ra_c:.6f},{row.dec_c:.6f}d&size={row.size_deg:.5f}"
@@ -55,10 +57,43 @@ class HttpBackend:
             self.cache.record(key, "cutout", dest, "ok", dest.stat().st_size, version, row.mode,
                               row.ra_c, row.dec_c, row.size_deg)
             time.sleep(self.cfg.fetch_pause_s)
-            return {"image_id": key, "status": "ok", "version": version}
+            n = dest.stat().st_size + (self.cache.psf_path(key).stat().st_size if self.cache.psf_path(key).exists() else 0)
+            return {"image_id": key, "status": "ok", "version": version, "nbytes": n}
         except Exception as e:  # keep going; failures are retried on the next `fetch`
             self.cache.record(key, "cutout", dest, f"error: {e}"[:200])
-            return {"image_id": key, "status": f"error: {e}"}
+            return {"image_id": key, "status": f"error: {e}", "nbytes": 0}
+
+
+class MirrorBackend:
+    """Copy images from another sxforce cache (cfg.mirror_dir = its <work>/cache): for runs on
+    pre-staged data, and for repeatable tests of the streaming loop without network access."""
+    def __init__(self, cfg, cache: Cache):
+        if not cfg.mirror_dir:
+            raise ValueError("fetch_backend: mirror needs mirror_dir")
+        self.cfg, self.cache = cfg, cache
+        self.src = Cache.__new__(Cache)
+        self.src.root, self.src.release = Path(cfg.mirror_dir), cache.release
+
+    def fetch_one(self, row) -> dict:
+        key = str(row.image_id)
+        if self.cache.has(key):
+            return {"image_id": key, "status": "cached", "nbytes": 0}
+        src, dest = self.src.cutout_path(key), self.cache.cutout_path(key)
+        try:
+            n = 0
+            for a, b in ((src, dest), (self.src.psf_path(key), self.cache.psf_path(key))):
+                if not a.exists():
+                    raise FileNotFoundError(a)
+                with atomic_path(b) as tmp:
+                    shutil.copyfile(a, tmp)
+                n += b.stat().st_size
+            with fits.open(dest) as h:
+                version = str(h[0].header.get("VERSION", ""))
+            self.cache.record(key, "cutout", dest, "ok", n, version, row.mode, row.ra_c, row.dec_c, row.size_deg)
+            return {"image_id": key, "status": "ok", "version": version, "nbytes": n}
+        except Exception as e:
+            self.cache.record(key, "cutout", dest, f"error: {e}"[:200])
+            return {"image_id": key, "status": f"error: {e}", "nbytes": 0}
 
 
 class S3Backend:
@@ -75,6 +110,8 @@ class S3Backend:
 def get_backend(cfg, cache):
     if cfg.fetch_backend in ("irsa_cutout", "full"):
         return HttpBackend(cfg, cache)
+    if cfg.fetch_backend == "mirror":
+        return MirrorBackend(cfg, cache)
     if cfg.fetch_backend == "s3":
         return S3Backend(cfg, cache)
     raise ValueError(cfg.fetch_backend)

@@ -1,16 +1,21 @@
 """Render unit-flux, PSF-convolved source templates on SPHEREx pixels.
 
 Pixel centres sit at integer (0-based) coordinates. Each pixel is sampled on an os x os fine grid
-(os = ePSF oversampling). Point sources: the ePSF is interpolated onto the fine grid at the source
-position. Extended sources: a fine-grid Sersic profile is convolved with the ePSF (FFT) and binned.
+(os = ePSF oversampling). Point sources: the ePSF's cubic B-spline is evaluated on the fine grid at the
+source position and summed into pixels. The fine grid is a tensor product, so this is two small
+matrix products with the spline coefficients (separable; no per-point interpolation call).
+Extended sources: a fine-grid Sersic profile is convolved with the ePSF (FFT) and binned.
 The ePSF is assumed to peak at its central sample and to sample 1/os pixel per element.
+
+`PsfKernel` holds one ePSF zone with its spline coefficients (and width-rescaled copies for extended
+sources), so they are computed once per zone and image rather than once per source.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 
 import numpy as np
-from scipy.ndimage import map_coordinates
+from scipy.ndimage import map_coordinates, spline_filter
 from scipy.signal import fftconvolve
 from scipy.special import gamma, gammainc
 
@@ -34,6 +39,68 @@ class Template:
     @property
     def total(self) -> float:
         return float(self.stamp.sum())
+
+
+_PAD = 3   # zero samples added around the ePSF before computing spline coefficients
+
+
+class PsfKernel:
+    """One ePSF zone (unit-sum stamp) with cached cubic-spline coefficients.
+
+    The coefficients are of the zero-padded stamp (mode 'grid-constant'), so the spline is the
+    ePSF continued by zeros; outside the stamp the template is 0, as with map_coordinates(mode='constant')."""
+
+    def __init__(self, psf: np.ndarray):
+        self.psf = np.asarray(psf, float)
+        padded = np.pad(self.psf, _PAD)
+        self.coef = spline_filter(padded, order=3, mode="grid-constant")
+        self.n = self.psf.shape[0]
+        self._centred: dict = {}
+
+    def centred(self, corr: "PsfCorrection", os: int) -> np.ndarray:
+        """ePSF rescaled in width by corr.scale about its centre (for convolution kernels)."""
+        k = round(float(corr.scale), 12)
+        out = self._centred.get(k)
+        if out is None:
+            out = _centred_psf(self.psf, corr, os)
+            self._centred[k] = out
+        return out
+
+
+def as_kernel(psf) -> PsfKernel:
+    return psf if isinstance(psf, PsfKernel) else PsfKernel(psf)
+
+
+def _bspline3(t):
+    a = np.abs(t)
+    return np.where(a < 1, 2 / 3 - a ** 2 + 0.5 * a ** 3, np.where(a < 2, (2 - a) ** 3 / 6, 0.0))
+
+
+def _psf_pixels(kern: PsfKernel, os, ix0, iy0, N, xs, ys, corr):
+    """Point-source template summed into the N x N pixels starting at (ix0, iy0)."""
+    c = (kern.n - 1) / 2.0
+    s = corr.scale
+    f = (np.arange(N * os) + 0.5) / os - 0.5
+
+    ncoef = kern.coef.shape[0]
+    pix = np.repeat(np.arange(N), os)                             # pixel of each fine position
+
+    def weights(o):                                               # (N, ncoef): fine positions summed per pixel
+        u = c + (o + f) * os / s
+        ok = (u >= 0) & (u <= kern.n - 1)                         # outside the stamp: 0 (mode='constant')
+        u, p = u[ok], pix[ok]
+        i0 = np.floor(u)
+        t = u - i0
+        w = np.stack([(1 - t) ** 3 / 6, 2 / 3 - t ** 2 + t ** 3 / 2,          # 4-tap cubic B-spline
+                      2 / 3 - (1 - t) ** 2 + (1 - t) ** 3 / 2, t ** 3 / 6])  # at i0-1 .. i0+2
+        col = i0.astype(int)[None, :] + np.arange(-1, 3)[:, None] + _PAD
+        idx = (p[None, :] * ncoef + col).ravel()
+        out = np.bincount(idx, w.ravel(), minlength=N * ncoef).reshape(N, ncoef)
+        return out / s                                            # 1/s per axis = 1/s^2 flux scaling
+
+    wy = weights(iy0 - ys - corr.dy)
+    wx = weights(ix0 - xs - corr.dx)
+    return wy @ kern.coef @ wx.T
 
 
 def sersic_b(n: float) -> float:
@@ -129,27 +196,26 @@ def render_template(psf, os, xs, ys, comps, cd_arcsec, hs=7, point_r=1.0,
                     corr: PsfCorrection | None = None, flip=False) -> Template:
     """comps: list of (n, r_arcsec, e1, e2, w). Returns the template for one source."""
     corr = corr or PsfCorrection()
+    kern = as_kernel(psf)
     rmax = max([c[1] for c in comps if c[4] > 0] + [0.0])
     pix = float(np.sqrt(abs(np.linalg.det(cd_arcsec))))
     hs = stamp_halfsize(hs, rmax, pix)
     N = 2 * hs + 1
     ix0, iy0 = int(round(xs)) - hs, int(round(ys)) - hs
-    xf, yf = _fine_axes(ix0, iy0, N, os)
-    cell_area = abs(np.linalg.det(cd_arcsec)) / os ** 2
-    fine = np.zeros((N * os, N * os))
-    psf_fine_pt = None
-    for (n, r, e1, e2, w) in comps:
-        if w <= 0:
-            continue
-        if n <= 0 or r < point_r:
-            if psf_fine_pt is None:
-                psf_fine_pt = _psf_on_fine(psf, os, xf, yf, xs, ys, corr)
-            fine += w * psf_fine_pt
-        else:
+    stamp = np.zeros((N, N))
+    w_pt = sum(w for (n, r, e1, e2, w) in comps if w > 0 and (n <= 0 or r < point_r))
+    if w_pt > 0:
+        stamp += w_pt * _psf_pixels(kern, os, ix0, iy0, N, xs, ys, corr)
+    ext = [c for c in comps if c[4] > 0 and not (c[0] <= 0 or c[1] < point_r)]
+    if ext:
+        xf, yf = _fine_axes(ix0, iy0, N, os)
+        cell_area = abs(np.linalg.det(cd_arcsec)) / os ** 2
+        fine = np.zeros((N * os, N * os))
+        ker = kern.centred(corr, os)
+        for (n, r, e1, e2, w) in ext:
             prof = _fine_profile(xf, yf, xs, ys, cd_arcsec, (n, r, e1, e2), cell_area, flip)
-            k = fftconvolve(prof, _centred_psf(psf, corr, os), mode="same")
-            fine += w * k
-    stamp = fine.reshape(N, os, N, os).sum(axis=(1, 3))
+            fine += w * fftconvolve(prof, ker, mode="same")
+        stamp += fine.reshape(N, os, N, os).sum(axis=(1, 3))
     return Template(ix0, iy0, stamp)
 
 

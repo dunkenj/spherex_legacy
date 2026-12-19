@@ -24,8 +24,8 @@ def _wcs():
     return w
 
 
-def test_process_exposure_recovers_fluxes(tmp_path, gauss_psf):
-    psf, os_ = gauss_psf
+def make_exposure(psf, os_):
+    """Synthetic cutout MEF (HDUList), its WCS and the true sources {id: (ra, dec, flux)}."""
     rng = np.random.default_rng(3)
     w = _wcs()
     cd = w.pixel_scale_matrix * 3600
@@ -67,11 +67,11 @@ def test_process_exposure_recovers_fluxes(tmp_path, gauss_psf):
                        fits.ImageHDU(np.zeros(img.shape, "i4"), name="FLAGS"),
                        fits.ImageHDU(var.astype("f4"), name="VARIANCE"),
                        fits.ImageHDU(zodi.astype("f4"), name="ZODI"), epsf, wavehdu])
-    cfg = Config(workdir=str(tmp_path), tile_nside=512, workers=1, prior_mode="none", psf_mode="pipeline")
-    cache = Cache(cfg.work, cfg.spherex_release)
-    hl.writeto(cache.cutout_path("exp1_D4"), overwrite=True)
-    cache.record("exp1_D4", "cutout", cache.cutout_path("exp1_D4"))
+    return hl, w, true
 
+
+def write_model(cfg, true):
+    """model.parquet / tiles.parquet for the synthetic sources ('nb' is a margin source)."""
     rows = []
     for k, (src, (ra, dec, f)) in enumerate(true.items()):
         z = dict(src_id=src, ra=ra, dec=dec, pmra=0.0, pmdec=0.0, parallax=np.nan, ref_epoch=2016.0,
@@ -89,6 +89,18 @@ def test_process_exposure_recovers_fluxes(tmp_path, gauss_psf):
     tiles = pd.DataFrame({"tile": ids, "ra": cra, "dec": cdec, "radius_deg": grid.radius_deg(ids), "n_owned": 1})
     model.to_parquet(cfg.work / "model.parquet")
     tiles.to_parquet(cfg.work / "tiles.parquet")
+
+
+
+def test_process_exposure_recovers_fluxes(tmp_path, gauss_psf):
+    psf, os_ = gauss_psf
+    hl, w, true = make_exposure(psf, os_)
+    cfg = Config(workdir=str(tmp_path), tile_nside=512, workers=1, prior_mode="none", psf_mode="pipeline")
+    cache = Cache(cfg.work, cfg.spherex_release)
+    hl.writeto(cache.cutout_path("exp1_D4"), overwrite=True)
+    cache.record("exp1_D4", "cutout", cache.cutout_path("exp1_D4"))
+
+    write_model(cfg, true)
 
     stages._init_worker(cfg)
     npairs = stages.process_exposure({"image_id": "exp1_D4", "obs_id": "exp1", "mjd": 60800.0, "detector": 4})
