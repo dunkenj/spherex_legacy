@@ -14,7 +14,7 @@ import numpy as np
 import pandas as pd
 from astropy.table import Table, vstack
 
-from .schema import FLUX_COLUMNS, LS_REF_EPOCH
+from .schema import FLUX_COLUMNS, LS_REF_EPOCH, NORTH_DEC_MIN
 
 NEEDED_COMMON = ["brickname", "objid", "ra", "dec", "type", "brick_primary"]
 OPTIONAL = ["ref_cat", "ref_id", "pmra", "pmdec", "parallax", "ref_epoch", "maskbits",
@@ -96,7 +96,7 @@ def normalise(df: pd.DataFrame, release: str) -> pd.DataFrame:
     out["maskbits"] = _col(df, "maskbits", 0)
     for c in FLUX_COLUMNS:
         out[c] = _col(df, c)
-    out["is_target"] = False
+    out["owned"] = False
     return out
 
 
@@ -108,28 +108,43 @@ def load_model_catalog(patterns, release: str) -> pd.DataFrame:
     return normalise(raw, release)
 
 
-def flag_targets(model: pd.DataFrame, targets: pd.DataFrame, cfg) -> pd.DataFrame:
-    """Mark model rows that are targets. Match on (brickname, objid) if available, else position."""
-    idc = cfg.target_id_columns or {}
-    model = model.copy()
-    if idc.get("brickname") in targets and idc.get("objid") in targets:
-        key = (targets[idc["brickname"]].astype(str).str.strip() + "_" +
-               targets[idc["objid"]].astype(int).astype(str))
-        model["is_target"] = model["src_id"].isin(set(key))
-        model["target_row"] = -1
-        lookup = dict(zip(key, range(len(targets))))
-        model.loc[model["is_target"], "target_row"] = model.loc[model["is_target"], "src_id"].map(lookup)
-        return model
-    from scipy.spatial import cKDTree
-    def xyz(ra, dec):
-        ra, dec = np.deg2rad(ra), np.deg2rad(dec)
-        return np.c_[np.cos(dec) * np.cos(ra), np.cos(dec) * np.sin(ra), np.sin(dec)]
-    tree = cKDTree(xyz(model.ra.values, model.dec.values))
-    chord = 2 * np.sin(np.deg2rad(cfg.target_match_radius_arcsec / 3600) / 2)
-    d, i = tree.query(xyz(targets[cfg.target_ra_col].values, targets[cfg.target_dec_col].values), distance_upper_bound=chord)
-    ok = np.isfinite(d)
-    model["is_target"] = False
-    model["target_row"] = -1
-    model.loc[i[ok], "is_target"] = True
-    model.loc[i[ok], "target_row"] = np.flatnonzero(ok)
-    return model
+def photsys_mask(ra, dec, photsys: str) -> np.ndarray:
+    """Sources belonging to one LS photometric system (DR8/DR9 convention: north = Dec >= 32.375 and
+    Galactic b > 0). photsys = none keeps everything (e.g. DR10, or a catalogue from one system only)."""
+    ra, dec = np.asarray(ra, float), np.asarray(dec, float)
+    if photsys in (None, "none"):
+        return np.ones(len(ra), bool)
+    from astropy.coordinates import SkyCoord
+    import astropy.units as u
+    b = SkyCoord(ra * u.deg, dec * u.deg).galactic.b.deg
+    north = (dec >= NORTH_DEC_MIN) & (b > 0)
+    if photsys == "north":
+        return north
+    if photsys == "south":
+        return ~north
+    raise ValueError(f"photsys must be none, north or south, got {photsys!r}")
+
+
+def in_box(ra, dec, box) -> np.ndarray:
+    """box = [ra_min, ra_max, dec_min, dec_max] (deg; ra_min > ra_max wraps through 0)."""
+    ra, dec = np.asarray(ra, float) % 360, np.asarray(dec, float)
+    r0, r1, d0, d1 = (float(v) for v in box)
+    r0, r1 = r0 % 360, r1 % 360
+    in_ra = (ra >= r0) & (ra < r1) if r0 <= r1 else (ra >= r0) | (ra < r1)
+    return in_ra & (dec >= d0) & (dec < d1)
+
+
+def build_model(model_catalog, release: str, owned_box=None, margin_catalogs=(), photsys="none") -> pd.DataFrame:
+    """The modelled catalogue: sources of `model_catalog` are owned (measured and reported) if inside
+    owned_box (all of them if None); everything else, plus `margin_catalogs`, is modelled only.
+    Duplicate src_id (a margin file overlapping the main one) keeps the owned copy."""
+    own = load_model_catalog(model_catalog, release)
+    own["owned"] = in_box(own.ra, own.dec, owned_box) if owned_box is not None else True
+    parts = [own]
+    if margin_catalogs:
+        mar = load_model_catalog(list(margin_catalogs), release)
+        mar["owned"] = False
+        parts.append(mar)
+    m = pd.concat(parts, ignore_index=True)
+    m = m.sort_values("owned", ascending=False).drop_duplicates("src_id").reset_index(drop=True)
+    return m[photsys_mask(m.ra, m.dec, photsys)].reset_index(drop=True)

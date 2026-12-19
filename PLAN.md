@@ -1,15 +1,19 @@
 # spherex_lofar: plan
 
 Forced photometry of Legacy Surveys (LS) sources on SPHEREx spectral images, producing a
-low-resolution 0.75-5 micron spectrum per source. Primary use: LoTSS-DR2 optical counterparts
-(matched to LS **DR8**) on SPHEREx **DR1** (Surveys 1+2, reprocessed). Runs on a laptop/workstation.
+low-resolution 0.75-5 micron spectrum per source, for every LS source in one sweep (or a sub-area of one),
+any LS release, on SPHEREx **DR1** (Surveys 1+2, reprocessed). The package is survey-agnostic: no external
+target list; other catalogues are associated downstream. Runs on a laptop/workstation; sweeps can run in
+parallel on a cluster. Scaling plan: `PLAN_sweeps.md`.
 
 ## Decisions
 - **Primary backend: sparse linear solver.** Positions and shapes are fixed, so each exposure is
-  `d = A x + b + noise` with PSF-convolved unit-flux templates; solved as regularised, non-negative
-  sparse least squares per exposure x HEALPix tile. Tractor is a later validation reference only.
+  `d = A x + b + noise` with PSF-convolved unit-flux templates; solved as regularised sparse least
+  squares per exposure x HEALPix tile by direct factorisation (CHOLMOD / SuperLU), owned sources
+  unbounded and margin sources >= 0. Tractor is a later validation reference only.
 - **Catalogue:** LS DR8 (types PSF/REX/EXP/DEV/COMP; shapeexp_*/shapedev_*; Gaia DR2 epoch 2015.5).
-  DR9/DR10 supported through the same schema. ALL LS sources are modelled (targets flagged).
+  DR9/DR10 supported through the same schema. ALL LS sources are modelled; those inside `owned_box`
+  are measured ("owned"), margin sources (outside it, or from neighbouring sweeps) only modelled.
 - **Release:** SPHEREx DR1 only (IRSA advises against mixing with QR2). Collection name is a
   config value; discover with `sxforce collections` (could not be resolved offline).
 - **Archive economy:** one archive query per coarse chunk (cached); ONE cutout request per
@@ -49,7 +53,7 @@ low-resolution 0.75-5 micron spectrum per source. Primary use: LoTSS-DR2 optical
 - Per-source wavelength/bandwidth come from WCS-WAVE (11x11 control points, bilinear), validated against
   the ePSF zone wavelengths (axis order auto-detected); zone CWAVE is the fallback (`wave_src` column).
 - Images with `FINAST != 0` are skipped (logged in `skipped_exposures.tsv`), as in the IRSA notebook.
-- `sxforce coverage [--plot]` reports images per detector at each stage and measured targets per nominal
+- `sxforce coverage [--plot]` reports images per detector at each stage and measured owned sources per nominal
   channel (nominal grid: 17 channels per band, equal in ln lambda; the true edges are in the mosaic cube's
   SPECTRAL_CHANNELS table).
 
@@ -66,7 +70,7 @@ low-resolution 0.75-5 micron spectrum per source. Primary use: LoTSS-DR2 optical
 ## Milestones
 1. [done] Scaffold: config, LS ingest, tiling, index/plan/fetch/cache, exposure loader, renderer,
    linear solver, Gaia PSF refinement, CLI, synthetic end-to-end test.
-2. Run `index`/`plan` on the real LoTSS field; measure real request counts and volumes.
+2. [done for the EN1 sweep subset] Run `index`/`plan` on a real field; measure request counts and volumes.
 3. Validate against IRSA Spectrophotometry Tool on 10-20 sources; fix assumptions 1-6.
 4. Tractor reference backend for cross-validation (optional).
 5. Empirical ePSF stacking; PSF vs wavelength QA.

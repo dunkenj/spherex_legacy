@@ -1,8 +1,8 @@
 # Plan: deblended SPHEREx photometry for all LS sources in a sweep
 
-Status (2026-12-18): revised proposal with the decisions in section 7 folded in. P0 (Sersic
-renderer fix) and P1 (direct solver) are implemented and have passed their gates; results in
-section 6. Everything from P2 on is still to do.
+Status (2026-12-19): revised proposal with the decisions in section 7 folded in. P0 (Sersic
+renderer fix), P1 (direct solver) and P2 (sweep-only, catalogue-agnostic products) are implemented
+and have passed their gates; results in section 6. Everything from P3 on is still to do.
 
 ## 1. Goal and approach
 
@@ -258,7 +258,7 @@ Test data: `sweep_subset_0p5deg2.fits` (LS DR8 north, RA 242.18-243.40, Dec 54.2
 |---|---|---|
 | P0 ✅ | Sersic renderer fix + `template_total`. **Result** (2 tiles, 247 sources): bright DEV drop rate 0.63% -> 0.13% (remaining 3 have chi2_red 11-147: image defects); DEV fluxes -9% (old bias); template_total 0.985-0.999 | DEV/EXP drop rate in those tiles ≈ 0; old/new flux ratio matches the old template totals; template_total within 0.98-1.00 except sources with real light outside the stamp |
 | P1 ✅ | CHOLMOD/SuperLU solver, BVLS `neighbours_only`, fallback, residual check, exact target errors. **Result** (real 6,778-unknown tile): errors = dense inverse to 1e-15; CHOLMOD = SuperLU to 1e-14 sigma; `nonneg=all` = old trf to 7e-5 sigma; fit 19.2 s -> 0.12 s (CHOLMOD, 160x) / 0.32 s (SuperLU, 60x); old local-error approximation = exact to 1e-4. Jacobi scaling added after the full run's CHOLMOD near-singular warnings (true cond 3e11 -> 95; target fluxes unchanged to 1e-14 sigma). **Full EN1 rerun** (563 images, 4 workers): ~30 min, previously ~7 h; after SED cuts, bright-source drop rate 0.21% -> 0.009% and spike rate 0.065% -> 0 | per tile: unconstrained fluxes equal a dense reference solve to 1e-6; BVLS satisfies KKT; ≥ 50x faster than `lsq_linear`; approx/exact error ratio in [0.95, 1.05] |
-| P2 | Sweep-only `prepare` (owned/margin, release column maps, photsys rule); all owned sources reported; `info_frac`, prior mean, flags; `exposures` table; binned product; LoTSS/target code and config removed | whole subset rerun: a source's flux is identical whether 1 or all sources are reported; `info_frac_min` calibrated (kept fraction vs z mag; scatter about running median ≈ errors); spectral outlier rate in kept rows < 0.1% |
+| P2 ✅ | Sweep-only `prepare` (owned/margin, release column maps, photsys rule); all owned sources reported; `info_frac`, prior mean, flags; `exposures` table; binned product; LoTSS/target code and config removed. **Result** (EN1 subset, 24,521 owned + 5,666 margin sources, 20 tiles, 570 images of which 481 contain owned sources; 4 workers, ~70 min; 13 s/image after rendering each template once per image): 6.78 M rows, 6.47 M with info_frac >= 0.5 for 24,519 sources; binned product for 24,428. Flux independent of the reported set (unit test: identical to machine precision). **info_frac_min = 0.5** kept: it retains 95-98% of rows at every z mag (14-24) and every source keeps rows; at 0.9 faint sources (z > 21) would keep only 17-27%. Scatter about the running median / err, relative to the 0.889 expected for pure noise with this estimator: 0.92 at z > 20 (errors ~8% conservative), 1.0 at z 18-19, 1.23 at z < 17 (bright-source errors too small: model error, mostly stars); rows with info_frac 0.5-0.7 scatter at 0.69 of expected (flux pulled toward the prior). Quality flags remove 14.1% of kept rows (LOW_VALID 8.7%, HIGH_CHI2 5.0%, IMG_BAD 3.1% from 250 of 6,234 (image, tile) fits; overlapping). Outlier gate measured independently of the OUTLIER flag (other quality flags only): >5 sigma drops 0.017%, spikes 0.003% (all sources); bright (median S/N >= 10) 0.11% / 0.04%, concentrated in PSF-type sources (0.16% vs 0.03-0.08% for DEV/EXP/COMP); the OUTLIER flag removes these. LoTSS-matched subset (1,403 associated downstream by position; same mapping as before) bright drop rate 0.022% (P1: 0.021%) | whole subset rerun: a source's flux is identical whether 1 or all sources are reported; `info_frac_min` calibrated (kept fraction vs z mag; scatter about running median ≈ errors); spectral outlier rate in kept rows < 0.1% |
 | P3 | Streaming `run` stage with bounded cache; per-image catalogue reads; rendering speed-ups | peak disk < 1 GB; killed and resumed run gives identical output; the west and east pseudo-sweeps together report every owned source exactly once, with fluxes within 0.1 sigma of the unsplit run (also for a shifted tiling); measured s/image used to update section 5 |
 | P4 | Spatially varying PSF correction; flux-dependent stamps for bright stars; SGA/shred flags | Gaia-star flux repeatability flat across detector position; residual chi2 near bright stars reduced |
 | P5 (next upgrade) | Two-pass prior; `keep_sweep_cache` / re-stream; margin-source pass-1 table | pass-2 scatter about the running median reduced for blended sources (max_corr > 0.5) without biasing isolated sources (median pass-2/pass-1 ratio within 1%); emission features (e.g. 3.3 um PAH) preserved in the bright-galaxy examples |
@@ -278,6 +278,7 @@ Test data: `sweep_subset_0p5deg2.fits` (LS DR8 north, RA 242.18-243.40, Dec 54.2
 
 Still open, to settle during implementation:
 
-- `info_frac_min` value (P2 calibration).
+- ~~`info_frac_min` value~~: 0.5 (P2 calibration). Bright-star error floor (errors 20-25% too
+  small at z < 17) to be handled with the P4 bright-star work.
 - Neighbour-sweep file discovery: derive paths from the sweep naming scheme vs list them in config.
 - Whether DR10's south-only footprint needs any photsys handling beyond skipping the rule.

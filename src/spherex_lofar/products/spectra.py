@@ -1,15 +1,43 @@
-"""Per-measurement results -> per-source spectra."""
+"""Per-exposure measurements -> per-run products.
+
+phot writes, per image, meas/<image>.parquet (one row per owned source measured in the image, all
+of them, whatever their info_frac) and meas/tile_fits/<image>.parquet (one row per (image, tile)
+fit). `collect` turns these into:
+
+  exposures.parquet       one row per (image, tile) fit: image metadata, PSF correction, background,
+                          solver, median chi2 and the `img_bad` flag
+  spectra.parquet         per-exposure rows with info_frac >= info_frac_min, with `flag_bits`
+  spectra_binned.parquet  every owned source: inverse-variance weighted flux per NOMINAL channel
+                          (102 = 6 bands x 17, coverage.nominal_channels) from unflagged rows
+
+Row flags (bitmask, `FLAG_*`): quality flags exclude a row from the binned product; MASKBITS and
+LOW_INFO are informational.
+"""
 from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
-MEAS_COLUMNS = ["src_id", "target_row", "tile", "image_id", "obs_id", "mjd", "detector", "wave_um", "bw_um", "wave_src",
-                "flux_ujy", "err_ujy", "chi2_red", "npix", "blend_frac", "max_corr", "valid_frac",
-                "background_ujy", "psf_mode", "psf_scale", "template_total", "solver", "n_bound", "version"]
-# template_total: sum of the target's unit-flux template over its stamp (fraction of the source's
+MEAS_COLUMNS = ["src_id", "tile", "image_id", "wave_um", "bw_um", "flux_ujy", "err_ujy", "prior_ujy", "info_frac",
+                "chi2_red", "npix", "blend_frac", "max_corr", "max_corr_id", "valid_frac", "template_total"]
+# template_total: sum of the source's unit-flux template over its stamp (fraction of the source's
 # light on the stamp, ~1 for compact sources; < 1 only for light genuinely outside the stamp).
+# prior_ujy / info_frac: LS-SED prior mean, and 1 - var_post/var_prior (0 = prior only, 1 = data only).
+TILE_FIT_COLUMNS = ["image_id", "tile", "obs_id", "mjd", "detector", "version", "wave_src", "psf_mode", "psf_scale",
+                    "psf_dx", "psf_dy", "background_ujy", "solver", "n_model", "n_owned_fit", "n_bound", "med_chi2",
+                    "err_check", "noise_ujy_pix"]
+
+FLAG_OUTLIER = 1       # > outlier_nsigma from the source's running spectral median
+FLAG_IMG_BAD = 2       # its (image, tile) fit has median chi2_red > img_chi2_max
+FLAG_LOW_VALID = 4     # valid_frac < flag_valid_min
+FLAG_HIGH_CHI2 = 8     # chi2_red > flag_chi2_max
+FLAG_MASKBITS = 16     # LS MASKBITS: bright star, medium star, large galaxy or cluster (informational)
+FLAG_DEGENERATE = 32   # max_corr > flag_corr_max: nearly degenerate with a neighbour
+FLAG_LOW_INFO = 64     # info_frac < info_frac_min (such rows are only in the binned product)
+FLAG_FIT_FALLBACK = 128  # solved by the iterative fallback (direct solver's KKT check failed)
+QUALITY_FLAGS = FLAG_OUTLIER | FLAG_IMG_BAD | FLAG_LOW_VALID | FLAG_HIGH_CHI2 | FLAG_DEGENERATE | FLAG_FIT_FALLBACK
 
 
 def write_measurements(df: pd.DataFrame, outdir: Path, name: str):
@@ -20,22 +48,106 @@ def write_measurements(df: pd.DataFrame, outdir: Path, name: str):
     tmp.replace(outdir / f"{name}.parquet")
 
 
-def collect(meas_dir: Path, out_path: Path) -> pd.DataFrame:
-    files = sorted(Path(meas_dir).glob("*.parquet"))
-    if not files:
-        raise FileNotFoundError(f"No measurement files in {meas_dir}")
+def _read_all(d: Path, columns) -> pd.DataFrame:
+    files = sorted(Path(d).glob("*.parquet"))
     frames = [pd.read_parquet(f) for f in files]
-    stale = [f.name for f, d in zip(files, frames) if "image_id" not in d]
+    stale = [f.name for f, x in zip(files, frames) if not set(columns) <= set(x.columns)]
     if stale:
-        print(f"WARNING: ignoring {len(stale)} measurement file(s) from the old obs_id-keyed schema "
-              f"(e.g. {stale[0]}); rerun `sxforce phot` for those exposures")
-    frames = [d for d in frames if "image_id" in d]
-    if not frames:
-        raise FileNotFoundError("No measurement files with the current schema; run `sxforce phot`")
-    df = pd.concat(frames, ignore_index=True)
-    df = df.sort_values(["src_id", "wave_um"]).reset_index(drop=True)
-    df.to_parquet(out_path, index=False)
-    return df
+        raise ValueError(f"{len(stale)} file(s) in {d} have an older schema (e.g. {stale[0]}): rerun "
+                         "`sxforce phot --force` (or move the old meas/ directory aside)")
+    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=columns)
+
+
+def running_median(df: pd.DataFrame, window: int):
+    """Per source, in wavelength order: centred rolling median of flux, and 1.4826 x the rolling
+    median absolute deviation about it (local spectral scatter). df must be sorted by (src_id, wave_um)."""
+    minp = max(3, window // 2)
+    roll = lambda s: s.rolling(window, center=True, min_periods=minp).median()   # noqa: E731
+    rm = df.groupby("src_id", sort=False).flux_ujy.transform(roll)
+    dev = (df.flux_ujy - rm).abs()
+    rs = 1.4826 * dev.groupby(df.src_id, sort=False).transform(roll)
+    return rm.to_numpy(), rs.to_numpy()
+
+
+def flag_rows(df: pd.DataFrame, fits: pd.DataFrame, model: pd.DataFrame, cfg) -> np.ndarray:
+    """Bitmask of FLAG_* per row. df must be sorted by (src_id, wave_um)."""
+    from ..catalog.schema import MASKBITS_FLAG
+    f = np.zeros(len(df), np.int16)
+
+    def put(mask, bit):
+        nonlocal f
+        f |= np.where(mask, bit, 0).astype(np.int16)
+
+    fi = fits.set_index(["image_id", "tile"])
+    key = pd.MultiIndex.from_arrays([df.image_id, df.tile])
+    put(fi.img_bad.reindex(key).fillna(False).to_numpy(bool), FLAG_IMG_BAD)
+    put(fi.solver.reindex(key).to_numpy() == "trf_fallback", FLAG_FIT_FALLBACK)
+    put(df.valid_frac.to_numpy() < cfg.flag_valid_min, FLAG_LOW_VALID)
+    put(df.chi2_red.to_numpy() > cfg.flag_chi2_max, FLAG_HIGH_CHI2)
+    put(df.max_corr.to_numpy() > cfg.flag_corr_max, FLAG_DEGENERATE)
+    put(df.info_frac.to_numpy() < cfg.info_frac_min, FLAG_LOW_INFO)
+    mb = model.set_index("src_id").maskbits.reindex(df.src_id).fillna(0).to_numpy().astype(np.int64)
+    put((mb & MASKBITS_FLAG) != 0, FLAG_MASKBITS)
+    # spectral outliers, judged against the running median of rows passing the other quality cuts;
+    # rows outside that reference set use the nearest reference row's median/scatter (same source)
+    ref = (f & QUALITY_FLAGS) == 0
+    tmp = pd.DataFrame({"src_id": df.src_id.to_numpy(), "rm": np.nan, "rs": np.nan})
+    if ref.any():
+        rm_s, rs_s = running_median(df[ref], cfg.outlier_window)
+        tmp.loc[ref, "rm"], tmp.loc[ref, "rs"] = rm_s, rs_s
+        if (~ref).any():
+            tmp[["rm", "rs"]] = tmp.groupby("src_id", sort=False)[["rm", "rs"]].transform(lambda s: s.ffill().bfill())
+    dev = np.abs(df.flux_ujy.to_numpy() - tmp.rm.to_numpy()) / np.hypot(df.err_ujy.to_numpy(), tmp.rs.to_numpy())
+    put(np.isfinite(dev) & (dev > cfg.outlier_nsigma), FLAG_OUTLIER)
+    return f
+
+
+def bin_spectra(df: pd.DataFrame) -> pd.DataFrame:
+    """Inverse-variance weighted mean per (source, nominal channel) over rows without quality flags."""
+    from .coverage import assign_channel, nominal_channels
+    ch = nominal_channels()
+    d = df[(df["flag_bits"].to_numpy() & QUALITY_FLAGS) == 0]
+    d = d.assign(channel=assign_channel(d.wave_um.to_numpy(float), ch))
+    d = d[(d.channel >= 0) & (d.err_ujy > 0)]
+    fl = d.flux_ujy.to_numpy(float)
+    w = 1.0 / d.err_ujy.to_numpy(float) ** 2
+    d = d.assign(_w=w, _wf=w * fl, _wl=w * d.wave_um.to_numpy(float), _wf2=w * fl ** 2)
+    a = d.groupby(["src_id", "channel"], sort=True).agg(
+        sw=("_w", "sum"), swf=("_wf", "sum"), swl=("_wl", "sum"), swf2=("_wf2", "sum"),
+        n=("flux_ujy", "size"), info_frac=("info_frac", "mean")).reset_index()
+    mean = a.swf / a.sw
+    chi2 = (a.swf2 - a.sw * mean ** 2) / np.maximum(a.n - 1, 1)     # reduced chi2 of the combination
+    return pd.DataFrame({
+        "src_id": a.src_id, "channel": a.channel.astype(np.int16),
+        "wave_um": (a.swl / a.sw).astype(np.float32),
+        "flux_ujy": mean.astype(np.float32), "err_ujy": (1 / np.sqrt(a.sw)).astype(np.float32),
+        "n": a.n.astype(np.int16), "chi2_red": np.where(a.n > 1, chi2, np.nan).astype(np.float32),
+        "info_frac": a.info_frac.astype(np.float32)})
+
+
+def collect(cfg) -> dict:
+    work = cfg.work
+    meas = _read_all(work / "meas", MEAS_COLUMNS)
+    if meas.empty:
+        raise FileNotFoundError(f"No measurement files in {work / 'meas'}; run `sxforce phot`")
+    fits = _read_all(work / "meas" / "tile_fits", TILE_FIT_COLUMNS)
+    fits["img_bad"] = fits.med_chi2 > cfg.img_chi2_max
+    model = pd.read_parquet(work / "model.parquet", columns=["src_id", "maskbits", "owned"])
+    meas = meas.sort_values(["src_id", "wave_um"]).reset_index(drop=True)
+    meas["flag_bits"] = flag_rows(meas, fits, model, cfg)
+    fits.sort_values(["image_id", "tile"]).to_parquet(work / "exposures.parquet", index=False)
+    keep = (meas.info_frac >= cfg.info_frac_min).to_numpy()
+    meas[keep].to_parquet(work / "spectra.parquet", index=False)
+    binned = bin_spectra(meas)
+    binned.to_parquet(work / "spectra_binned.parquet", index=False)
+    nq = int(((meas["flag_bits"][keep] & QUALITY_FLAGS) > 0).sum())
+    return {
+        "exposures.parquet": f"{len(fits)} (image, tile) fits from {fits.image_id.nunique()} images "
+                             f"({int(fits.img_bad.sum())} flagged img_bad)",
+        "spectra.parquet": f"{int(keep.sum())} of {len(meas)} rows with info_frac >= {cfg.info_frac_min} for "
+                           f"{meas[keep].src_id.nunique()} of {int(model.owned.sum())} owned sources ({nq} with quality flags)",
+        "spectra_binned.parquet": f"{len(binned)} (source, channel) bins for {binned.src_id.nunique()} sources",
+    }
 
 
 class Spectrum:
@@ -43,7 +155,8 @@ class Spectrum:
     def __init__(self, df: pd.DataFrame, src_id: str):
         self.table = df[df.src_id == src_id].sort_values("wave_um")
 
-    def arrays(self, max_blend: float = 1.0, max_chi2: float = float("inf")):
+    def arrays(self, quality_only: bool = True):
         t = self.table
-        t = t[(t.blend_frac.fillna(0) <= max_blend) & (t.chi2_red.fillna(0) <= max_chi2)]
+        if quality_only and "flag_bits" in t:
+            t = t[(t["flag_bits"] & QUALITY_FLAGS) == 0]
         return t.wave_um.values, t.flux_ujy.values, t.err_ujy.values

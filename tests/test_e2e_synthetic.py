@@ -75,7 +75,7 @@ def test_process_exposure_recovers_fluxes(tmp_path, gauss_psf):
     rows = []
     for k, (src, (ra, dec, f)) in enumerate(true.items()):
         z = dict(src_id=src, ra=ra, dec=dec, pmra=0.0, pmdec=0.0, parallax=np.nan, ref_epoch=2016.0,
-                 is_gaia=False, is_target=src != "nb", target_row=k,
+                 is_gaia=False, owned=src != "nb", maskbits=0,
                  c1_n=0.0, c1_r=0.0, c1_e1=0.0, c1_e2=0.0, c1_w=1.0,
                  c2_n=0.0, c2_r=0.0, c2_e1=0.0, c2_e2=0.0, c2_w=0.0)
         rows.append(z)
@@ -84,9 +84,9 @@ def test_process_exposure_recovers_fluxes(tmp_path, gauss_psf):
     model["tile"] = grid.tile_of(model.ra.values, model.dec.values)
     for c in ["flux_g", "flux_r", "flux_z", "flux_w1", "flux_w2", "flux_w3", "flux_w4"]:
         model[c] = np.nan
-    ids = np.unique(model[model.is_target].tile)
+    ids = np.unique(model[model.owned].tile)
     cra, cdec = grid.centers(ids)
-    tiles = pd.DataFrame({"tile": ids, "ra": cra, "dec": cdec, "radius_deg": grid.radius_deg(ids), "n_targets": 1})
+    tiles = pd.DataFrame({"tile": ids, "ra": cra, "dec": cdec, "radius_deg": grid.radius_deg(ids), "n_owned": 1})
     model.to_parquet(cfg.work / "model.parquet")
     tiles.to_parquet(cfg.work / "tiles.parquet")
 
@@ -94,15 +94,19 @@ def test_process_exposure_recovers_fluxes(tmp_path, gauss_psf):
     npairs = stages.process_exposure({"image_id": "exp1_D4", "obs_id": "exp1", "mjd": 60800.0, "detector": 4})
     assert npairs >= 1
     meas = pd.read_parquet(cfg.work / "meas" / "exp1_D4.parquet")
-    assert set(meas.src_id) == {"t1", "t2", "t3"}
+    fits_ = pd.read_parquet(cfg.work / "meas" / "tile_fits" / "exp1_D4.parquet")
+    assert set(meas.src_id) == {"t1", "t2", "t3"}                 # owned only: the margin source "nb" is not reported
+    assert len(fits_) == npairs
+    fr = fits_.iloc[0]
+    assert fr.version == "7.0.5" and fr.image_id == "exp1_D4" and fr.obs_id == "exp1" and fr.detector == 4
+    assert fr.wave_src == "wave_table" and fr.solver in ("cholmod", "superlu")
     for _, r in meas.iterrows():
         f = true[r.src_id][2]
         assert abs(r.flux_ujy - f) < 4 * r.err_ujy + 0.02 * f, (r.src_id, r.flux_ujy, f, r.err_ujy)
-        assert r.version == "7.0.5" and r.image_id == "exp1_D4" and r.obs_id == "exp1" and r.detector == 4
-        assert r.wave_src == "wave_table"
+        assert r.image_id == "exp1_D4" and r.info_frac == 1.0      # prior_mode none: data only
         ra, dec, _ = true[r.src_id]
         _, yy = w.all_world2pix(ra, dec, 0)
-        assert abs(r.wave_um - (1.1 + 0.0004 * (yy + 1))) < 1e-6 and abs(r.bw_um - 0.03) < 1e-9
+        assert abs(r.wave_um - (1.1 + 0.0004 * (yy + 1))) < 1e-5 and abs(r.bw_um - 0.03) < 1e-6   # float32
     # t1 has a close neighbour -> more blended / larger error than the isolated t3 at lower flux
     assert meas.set_index("src_id").loc["t1", "blend_frac"] > meas.set_index("src_id").loc["t3", "blend_frac"]
 
@@ -112,5 +116,15 @@ def test_process_exposure_recovers_fluxes(tmp_path, gauss_psf):
     (cfg.work / "meas" / "exp1_D4.parquet").unlink()
     stages._init_worker(cfg2)
     stages.process_exposure({"image_id": "exp1_D4", "obs_id": "exp1", "mjd": 60800.0, "detector": 4})
-    m2 = pd.read_parquet(cfg.work / "meas" / "exp1_D4.parquet")
+    m2 = pd.read_parquet(cfg.work / "meas" / "tile_fits" / "exp1_D4.parquet")
     assert set(m2.wave_src) == {"zone"}
+
+    # collect: products, flags and binned spectra
+    from spherex_lofar.products.spectra import QUALITY_FLAGS, collect
+    out = collect(cfg2)
+    assert set(out) == {"exposures.parquet", "spectra.parquet", "spectra_binned.parquet"}
+    sp_ = pd.read_parquet(cfg.work / "spectra.parquet")
+    assert set(sp_.src_id) == {"t1", "t2", "t3"} and (sp_["flag_bits"] & QUALITY_FLAGS == 0).all()
+    b = pd.read_parquet(cfg.work / "spectra_binned.parquet")
+    assert set(b.src_id) == {"t1", "t2", "t3"} and (b.n == 1).all()
+    assert len(pd.read_parquet(cfg.work / "exposures.parquet")) == npairs

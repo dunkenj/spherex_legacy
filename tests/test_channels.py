@@ -88,10 +88,10 @@ def test_nominal_channels_and_coverage_tables():
     meas = pd.DataFrame({"src_id": np.where(np.arange(102) % 2 == 0, "a", "b"), "wave_um": waves,
                          "detector": ch.band.to_numpy(), "image_id": [f"i{k}" for k in range(102)]})
     assert (cov.assign_channel(waves, ch) == ch.channel.to_numpy()).all()
-    ct = cov.channel_table(meas, n_targets=2)
+    ct = cov.channel_table(meas, n_owned=2)
     assert (ct.n_meas == 1).all()
     # a source missing one band entirely is visible as empty channels
-    ct2 = cov.channel_table(meas[meas.detector != 3], n_targets=2)
+    ct2 = cov.channel_table(meas[meas.detector != 3], n_owned=2)
     assert (ct2.n_meas == 0).sum() == 17
     idx = pd.DataFrame({"image_id": [f"i{k}" for k in range(102)], "detector": ch.band.to_numpy().astype(float)})
     st = cov.stage_table(idx, None, set(), meas)

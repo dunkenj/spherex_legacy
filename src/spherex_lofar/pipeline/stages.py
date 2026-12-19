@@ -10,7 +10,6 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from astropy.table import Table
 
 from ..archive.cache import Cache, safe_name
 from ..archive.fetch import fetch_all
@@ -18,35 +17,43 @@ from ..archive.index import ExposureIndex, build_index
 from ..archive.plan import plan_fetch, summarise
 from ..catalog.epoch import propagate
 from ..catalog.gaia import fetch_gaia, gaia_from_ls
-from ..catalog.ls_io import flag_targets, load_model_catalog
-from ..footprint.tiling import SourceIndex, TileGrid
+from ..catalog.ls_io import build_model
+from ..footprint.tiling import SourceIndex, TileGrid, _xyz as _unit_xyz
 from ..imaging.exposure import BadExposure, Exposure
 from ..models.render import PsfCorrection, render_template
 from ..models.seds import ls_sed_prior
 from ..phot.linear_backend import fit_linear
-from ..products.spectra import MEAS_COLUMNS, collect, write_measurements
+from ..products.spectra import MEAS_COLUMNS, TILE_FIT_COLUMNS, collect, write_measurements
 from ..psf import gaia_psf
 
 
 # ----------------------------------------------------------------------------- prepare
 def prepare(cfg):
+    """Model catalogue for the run: owned sources (model_catalog inside owned_box) are measured and
+    reported; margin sources (outside owned_box, or from margin_catalogs) are modelled only. Margin
+    sources farther than a tile ROI from every owned tile are dropped."""
     work = cfg.work
     work.mkdir(parents=True, exist_ok=True)
-    model = load_model_catalog(cfg.model_catalog, cfg.ls_release)
-    tg = Table.read(cfg.targets).to_pandas()
-    for c in tg.columns:
-        if tg[c].dtype == object:
-            tg[c] = tg[c].map(lambda v: v.decode().strip() if isinstance(v, bytes) else v)
-    model = flag_targets(model, tg, cfg)
+    model = build_model(cfg.model_catalog, cfg.ls_release, cfg.owned_box, cfg.margin_catalogs, cfg.photsys)
     grid = TileGrid(cfg.tile_nside)
     model["tile"] = grid.tile_of(model.ra.values, model.dec.values)
-    t = model[model.is_target]
-    ids, counts = np.unique(t.tile.values, return_counts=True)
+    own = model[model.owned]
+    if own.empty:
+        raise SystemExit("No owned sources: check model_catalog / owned_box / photsys")
+    ids, counts = np.unique(own.tile.values, return_counts=True)
     cra, cdec = grid.centers(ids)
-    tiles = pd.DataFrame({"tile": ids, "ra": cra, "dec": cdec, "radius_deg": grid.radius_deg(ids), "n_targets": counts})
+    rad = grid.radius_deg(ids)
+    tiles = pd.DataFrame({"tile": ids, "ra": cra, "dec": cdec, "radius_deg": rad, "n_owned": counts})
+    # keep margin sources that can fall in an owned tile's ROI (bounding box + margin + stamps)
+    pad = 1.5 * rad.max() + cfg.margin_arcsec / 3600 + 2.0 / 60
+    d, _ = SourceIndex(cra, cdec).tree.query(_unit_xyz(model.ra.values, model.dec.values))
+    near = 2 * np.rad2deg(np.arcsin(np.clip(d / 2, 0, 1))) <= pad
+    n_far = int((~near & ~model.owned).sum())
+    model = model[near | model.owned].reset_index(drop=True)
     model.to_parquet(work / "model.parquet")
     tiles.to_parquet(work / "tiles.parquet")
-    print(f"model sources: {len(model)}  targets matched: {int(model.is_target.sum())}/{len(tg)}  tiles: {len(tiles)}")
+    print(f"model sources: {len(model)} ({int(model.owned.sum())} owned, {int((~model.owned).sum())} margin; "
+          f"{n_far} distant margin sources dropped)  tiles: {len(tiles)}")
 
 
 # ----------------------------------------------------------------------------- index / plan / fetch
@@ -314,6 +321,9 @@ def _init_worker(cfg):
     _G["cache"] = Cache(cfg.work, cfg.spherex_release)
 
 
+_COMP_COLS = ["c1_n", "c1_r", "c1_e1", "c1_e2", "c1_w", "c2_n", "c2_r", "c2_e1", "c2_e2", "c2_w"]
+
+
 def _components(row):
     return [(row.c1_n, row.c1_r, row.c1_e1, row.c1_e2, row.c1_w),
             (row.c2_n, row.c2_r, row.c2_e1, row.c2_e2, row.c2_w)]
@@ -350,6 +360,7 @@ def process_exposure(rec: dict) -> int:
     rad = max(np.hypot((rra[1:] - rra[0]) * np.cos(np.deg2rad(rdec[0])), rdec[1:] - rdec[0])) + 0.02
     near = sidx.cone(rra[0], rdec[0], rad)
     if len(near) == 0:
+        _mark_phot_done(cfg, obs)
         return 0
     sub = model.iloc[near].reset_index(drop=True)
     ra, dec = propagate(sub.ra, sub.dec, sub.pmra, sub.pmdec, sub.ref_epoch, exp.mjd)
@@ -357,9 +368,22 @@ def process_exposure(rec: dict) -> int:
     hs = cfg.stamp_halfsize_pix
     marg = int(np.ceil(cfg.margin_arcsec / exp.pix_arcsec))
     zones = exp.zones_for(np.clip(x, 0, w - 1), np.clip(y, 0, h - 1))
-    rows = []
+    rows, trecs = [], []
+    owned = sub.owned.to_numpy()
+    comp_arr = sub[_COMP_COLS].to_numpy(float)                       # (n, 10): c1_* then c2_*
+    tpl_cache = {}                                                   # source -> template, shared by all tiles
+
+    def template(i):
+        t_ = tpl_cache.get(i)
+        if t_ is None:
+            c = comp_arr[i]
+            t_ = render_template(exp.epsf.stamp(zones[i]), exp.epsf.ovsmp, x[i], y[i], [tuple(c[:5]), tuple(c[5:])],
+                                 exp.cd_arcsec, hs, cfg.point_like_r_arcsec, corr, cfg.ls_shape_flip_sign)
+            tpl_cache[i] = t_
+        return t_
+
     for t in tiles.itertuples():
-        tsub = sub[(sub.tile == t.tile) & sub.is_target]
+        tsub = sub[(sub.tile == t.tile) & sub.owned]
         if tsub.empty:
             continue
         cx, cy = grid.corners([t.tile])
@@ -371,11 +395,7 @@ def process_exposure(rec: dict) -> int:
         if not tin.any():
             continue
         sel = np.flatnonzero((x > roi[0] - hs) & (x < roi[1] + hs) & (y > roi[2] - hs) & (y < roi[3] + hs))
-        tpl = []
-        for i in sel:
-            r = sub.iloc[i]
-            tpl.append(render_template(exp.epsf.stamp(zones[i]), exp.epsf.ovsmp, x[i], y[i], _components(r),
-                                       exp.cd_arcsec, hs, cfg.point_like_r_arcsec, corr, cfg.ls_shape_flip_sign))
+        tpl = [template(i) for i in sel]
         selset = set(sel.tolist())
         tcols = [int(np.flatnonzero(sel == i)[0]) for i in np.flatnonzero(tin) if i in selset]
         if not tcols:
@@ -389,23 +409,40 @@ def process_exposure(rec: dict) -> int:
         mu = ivp = None
         if cfg.prior_mode == "ls_sed":
             mu, ivp = ls_sed_prior(sub.iloc[sel], float(exp.epsf.cwave[zc]), cfg.prior_floor_nsigma * noise, cfg.prior_scale)
+        # every owned source in the ROI is unbounded (not just this tile's), so a source's flux does
+        # not depend on which tile or sources are being reported
         res = fit_linear(exp.flux, exp.ivar, tpl, (x0, x1, y0, y1), mu, ivp, tcols, cfg.nonneg, cfg.fit_background,
-                         solver=cfg.solver)
+                         solver=cfg.solver, unbounded=np.flatnonzero(owned[sel]),
+                         err_check_n=cfg.err_check_n, seed=int(t.tile) % 2**31)
         s = sub.iloc[sel[tcols]]
         wv, bwv, wsrc = exp.wave_at(x[sel[tcols]], y[sel[tcols]], cfg.wavelength_source)
+        tc = np.asarray(tcols)
+        if mu is not None:
+            prior = mu[tc]
+            info = np.clip(1.0 - res.err ** 2 * ivp[tc], 0.0, 1.0)      # 1 - var_post / var_prior
+        else:
+            prior, info = np.full(len(tc), np.nan), np.ones(len(tc))
+        cid = np.where(res.corr_idx >= 0, sub.src_id.to_numpy()[sel[np.clip(res.corr_idx, 0, None)]], "")
+        f4 = np.float32
         rows.append(pd.DataFrame({
-            "src_id": s.src_id.values, "target_row": s.target_row.values, "tile": t.tile, "image_id": obs, "obs_id": rec.get("obs_id"),
-            "mjd": exp.mjd, "detector": rec.get("detector", np.nan),
-            "wave_um": wv, "bw_um": bwv, "wave_src": wsrc,
-            "flux_ujy": res.flux, "err_ujy": res.err, "chi2_red": res.chi2_red, "npix": res.npix,
-            "blend_frac": res.blend_frac, "max_corr": res.max_corr, "valid_frac": res.valid_frac,
-            "background_ujy": res.background, "psf_mode": psf_mode, "psf_scale": corr.scale,
-            "template_total": [tpl[j].total if tpl[j] is not None else np.nan for j in tcols],
-            "solver": res.solver, "n_bound": res.n_bound,
-            "version": exp.version}))
+            "src_id": s.src_id.values, "tile": np.int32(t.tile), "image_id": obs,
+            "wave_um": wv.astype(f4), "bw_um": np.asarray(bwv, f4),
+            "flux_ujy": res.flux.astype(f4), "err_ujy": res.err.astype(f4),
+            "prior_ujy": prior.astype(f4), "info_frac": info.astype(f4),
+            "chi2_red": res.chi2_red.astype(f4), "npix": res.npix.astype(np.int16),
+            "blend_frac": res.blend_frac.astype(f4), "max_corr": res.max_corr.astype(f4), "max_corr_id": cid,
+            "valid_frac": res.valid_frac.astype(f4),
+            "template_total": np.array([tpl[j].total if tpl[j] is not None else np.nan for j in tcols], f4)}))
+        trecs.append(dict(
+            image_id=obs, tile=int(t.tile), obs_id=rec.get("obs_id"), mjd=exp.mjd, detector=rec.get("detector", np.nan),
+            version=exp.version, wave_src=str(wsrc[0]), psf_mode=psf_mode, psf_scale=corr.scale, psf_dx=corr.dx,
+            psf_dy=corr.dy, background_ujy=res.background, solver=res.solver, n_model=len(sel), n_owned_fit=len(tc),
+            n_bound=res.n_bound, med_chi2=float(np.nanmedian(res.chi2_red)) if np.isfinite(res.chi2_red).any() else np.nan,
+            err_check=res.err_check, noise_ujy_pix=noise))
     if rows:
         (cfg.work / "meas").mkdir(exist_ok=True)
         write_measurements(pd.concat(rows, ignore_index=True)[MEAS_COLUMNS], cfg.work / "meas", safe_name(obs))
+        write_measurements(pd.DataFrame(trecs)[TILE_FIT_COLUMNS], cfg.work / "meas" / "tile_fits", safe_name(obs))
     _mark_phot_done(cfg, obs)
     return len(rows)
 
@@ -443,5 +480,6 @@ def phot(cfg, force=False):
 
 
 def collect_stage(cfg):
-    df = collect(cfg.work / "meas", cfg.work / "spectra.parquet")
-    print(f"{len(df)} measurements for {df.src_id.nunique()} sources -> {cfg.work / 'spectra.parquet'}")
+    out = collect(cfg)
+    for k, v in out.items():
+        print(f"{k}: {v}")

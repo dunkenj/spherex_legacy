@@ -1,18 +1,16 @@
 # spherex_lofar example configuration (all paths relative to cwd unless absolute)
 workdir: work
 
-# --- input catalogues -------------------------------------------------------
-# Model catalogue: ALL Legacy Surveys sources over the footprint (+ margin).
-# Neighbours must be modelled even if they are not targets (SPHEREx pixels ~6").
-model_catalog: ["data/ls_dr8/sweep-*.fits"]   # sweeps or brick tractor catalogues
+# --- input catalogue (sweep-only) -------------------------------------------
+# Every LS source in model_catalog inside owned_box is measured ("owned"); the rest of
+# model_catalog and any margin_catalogs (neighbouring sweeps) are modelled only, so sources near
+# the edge are deblended against their true neighbours. No external target list: associate other
+# catalogues (radio, X-ray, ...) downstream by src_id (<brickname>_<objid>) or position.
+model_catalog: ["data/ls_dr8/sweep-240p050-250p055.fits"]   # one sweep (or a subset file)
 ls_release: dr8                                # dr8 | dr9 | dr10
-# Targets (e.g. LoTSS-DR2 optical IDs). Matched to the model catalogue by
-# (brickname, objid) if both columns exist, else by position.
-targets: data/lotss_optical_ids.fits
-target_id_columns: {brickname: brickname, objid: objid}   # optional
-target_ra_col: ra
-target_dec_col: dec
-target_match_radius_arcsec: 1.0
+owned_box: null                                # [ra_min, ra_max, dec_min, dec_max]; null = the whole sweep
+margin_catalogs: []                            # neighbouring sweep files, for sources near the sweep edges
+photsys: none                                  # none | north | south (DR8/DR9: keep one photometric system)
 
 # --- SPHEREx archive --------------------------------------------------------
 spherex_release: dr1          # namespace for the local cache
@@ -62,3 +60,13 @@ prior_scale: 5.0              # sigma = max(scale*|mu|, floor)
 prior_floor_nsigma: 5.0       # floor = this * median per-pixel noise
 ls_shape_flip_sign: false     # TODO(validate) orientation convention vs LS cutouts
 workers: 4
+err_check_n: 20                 # per fit, this many owned sources also get exact errors (logged in exposures.parquet)
+
+# ---- collect: reporting threshold and row flags (re-run `collect` to change; no refit needed) ----
+info_frac_min: 0.5              # per-exposure rows kept if info_frac = 1 - var_post/var_prior >= this
+img_chi2_max: 3.0               # flag an (image, tile) fit whose owned sources have median chi2_red above this
+flag_chi2_max: 5.0
+flag_valid_min: 0.8
+flag_corr_max: 0.95
+outlier_nsigma: 5.0             # flag rows this far from the source's running spectral median
+outlier_window: 11

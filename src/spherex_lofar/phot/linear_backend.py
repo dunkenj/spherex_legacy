@@ -3,15 +3,19 @@
 With positions and shapes fixed the model is  d = A x + b*1 + noise,  A = PSF-convolved unit-flux
 templates. We minimise
     sum_pix ivar*(d - A x - b)^2  +  sum_src prior_ivar*(x - mu)^2     subject to x_j >= 0, j in B
-where the bounded set B is all sources (nonneg="all"), the non-target neighbours only
-(nonneg="neighbours_only", the default: reported sources stay unbiased) or empty ("none").
+where the bounded set B is all sources (nonneg="all"), all but the `unbounded` sources
+(nonneg="neighbours_only", the default; `unbounded` defaults to the targets, and the pipeline
+passes every source owned by the run, so a flux never depends on which sources are reported), or
+empty ("none").
 
 Solver: the normal equations N x = r (N = A^T W A + P, sparse, symmetric positive definite once every
 source has a prior or pixels) are factorised directly: CHOLMOD (scikit-sparse) if available, else
 SuperLU. Bounds use block principal pivoting (Portugal, Judice & Vicente 1994) on the free set, with
 a KKT check at exit; if that fails, scipy's lsq_linear (trf/LSMR) is the fallback.
-Uncertainties for the *targets* are the exact marginal errors sqrt(diag(N^-1)) of the full
-(unbounded) normal matrix, i.e. marginalised over all modelled sources.
+Uncertainties for the *targets* are marginal errors of the full (unbounded) normal matrix:
+err_mode="exact" solves for diag(N^-1) (~1 ms per target); "local" (default) inverts each target's
+block of direct neighbours, which matched the exact values to 1e-4 on EN1; `err_check_n` targets
+are also solved exactly and the median local/exact ratio is returned as `err_check`.
 """
 from __future__ import annotations
 
@@ -134,13 +138,16 @@ class FitResult:
     background: float
     solver: str = ""          # cholmod | superlu | trf_fallback (| none if nothing to fit)
     n_bound: int = 0          # bounded variables held at zero
+    corr_idx: np.ndarray | None = None   # column index of each target's most correlated source (-1: none)
+    err_check: float = np.nan            # median local/exact error ratio over the sampled targets
 
 
 def fit_linear(data, ivar, templates: list, roi, prior_mu=None, prior_ivar=None, targets=None,
-               nonneg="neighbours_only", fit_background=True, solver="auto") -> FitResult:
+               nonneg="neighbours_only", fit_background=True, solver="auto", unbounded=None,
+               err_mode="local", err_check_n=0, seed=0) -> FitResult:
     """data/ivar: 2D arrays (uJy/pix, 1/uJy^2). roi = (x0, x1, y0, y1) half-open pixel box to fit.
     templates: list of Template (None allowed for sources off the image). targets: indices to report
-    (default all)."""
+    (default all). unbounded: indices never bounded under nonneg="neighbours_only" (default: targets)."""
     x0, x1, y0, y1 = roi
     x0, y0 = max(x0, 0), max(y0, 0)
     x1, y1 = min(x1, data.shape[1]), min(y1, data.shape[0])
@@ -165,7 +172,8 @@ def fit_linear(data, ivar, templates: list, roi, prior_mu=None, prior_ivar=None,
         vals.append(sub.ravel())
     nan = np.full(len(targets), np.nan)
     if not rows:
-        return FitResult(nan, nan, nan, np.zeros(len(targets), int), nan, nan, nan, np.nan, "none")
+        return FitResult(nan, nan, nan, np.zeros(len(targets), int), nan, nan, nan, np.nan, "none",
+                         corr_idx=np.full(len(targets), -1))
     A = sp.csr_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(W * H, nsrc))
     d = data[y0:y1, x0:x1].ravel()
     iv = ivar[y0:y1, x0:x1].ravel()
@@ -196,7 +204,7 @@ def fit_linear(data, ivar, templates: list, roi, prior_mu=None, prior_ivar=None,
         bounded[:nsrc] = True
     elif mode == "neighbours_only":
         bounded[:nsrc] = True
-        bounded[targets] = False
+        bounded[targets if unbounded is None else np.asarray(unbounded, int)] = False
 
     solve_full, name = factorize(N, solver)               # full (unbounded) factor: errors + first solve
     if bounded.any():
@@ -226,13 +234,20 @@ def fit_linear(data, ivar, templates: list, roi, prior_mu=None, prior_ivar=None,
     bg = x[nsrc] if fit_background else 0.0
     n_bound = int((bounded & (x <= 0)).sum())
 
-    # exact marginal variances of the targets (unbounded Hessian)
-    var_t = np.empty(len(targets))
-    for c0 in range(0, len(targets), 256):              # chunk the right-hand sides
-        tc = targets[c0:c0 + 256]
-        E = np.zeros((ncol, len(tc)))
-        E[tc, np.arange(len(tc))] = 1.0
-        var_t[c0:c0 + len(tc)] = solve_full(E)[tc, np.arange(len(tc))]
+    def exact_var(idx):
+        out = np.empty(len(idx))
+        for c0 in range(0, len(idx), 256):              # chunk the right-hand sides
+            tc = idx[c0:c0 + 256]
+            E = np.zeros((ncol, len(tc)))
+            E[tc, np.arange(len(tc))] = 1.0
+            out[c0:c0 + len(tc)] = solve_full(E)[tc, np.arange(len(tc))]
+        return out
+
+    var_t = exact_var(targets) if err_mode == "exact" else None
+    check_k = np.array([], int)
+    if err_mode != "exact" and err_check_n > 0 and len(targets):
+        check_k = np.sort(np.random.default_rng(seed).choice(len(targets), min(err_check_n, len(targets)), replace=False))
+        var_check = exact_var(targets[check_k])
 
     # diagnostics per target
     model = A @ flux + bg
@@ -244,6 +259,7 @@ def fit_linear(data, ivar, templates: list, roi, prior_mu=None, prior_ivar=None,
     npix = np.zeros(len(targets), int)
     blend = np.full(len(targets), np.nan)
     mcorr = np.full(len(targets), np.nan)
+    cidx = np.full(len(targets), -1)
     vfrac = np.full(len(targets), np.nan)
     for k, i in enumerate(targets):
         s, e = Acsc.indptr[i], Acsc.indptr[i + 1]
@@ -260,12 +276,27 @@ def fit_linear(data, ivar, templates: list, roi, prior_mu=None, prior_ivar=None,
         nb = np.union1d(nb, [i])
         Nloc = N[nb][:, nb].toarray()
         ii = int(np.flatnonzero(nb == i)[0])
-        err[k] = np.sqrt(max(var_t[k], 0.0))
+        if var_t is not None:
+            err[k] = np.sqrt(max(var_t[k], 0.0))
+        else:
+            e_i = np.zeros(len(nb)); e_i[ii] = 1.0
+            try:
+                err[k] = np.sqrt(max(np.linalg.solve(Nloc, e_i)[ii], 0.0))
+            except np.linalg.LinAlgError:
+                err[k] = np.sqrt(max(np.linalg.pinv(Nloc)[ii, ii], 0.0))
         dg = np.sqrt(np.clip(np.diag(Nloc), 1e-300, None))
         C = np.abs(Nloc / np.outer(dg, dg))
         C[ii, ii] = 0
-        mcorr[k] = C[ii].max() if len(nb) > 1 else 0.0
+        if len(nb) > 1:
+            jj = int(C[ii].argmax())
+            mcorr[k] = C[ii, jj]
+            cidx[k] = int(nb[jj]) if nb[jj] < nsrc else -1    # -1: the background term
+        else:
+            mcorr[k] = 0.0
         m_other = model[r_i] - bg - a_i * flux[i]
         denom = (a_i * (m_other + a_i * flux[i])).sum()
         blend[k] = np.clip((a_i * m_other).sum() / denom, 0, 1) if denom > 0 else np.nan
-    return FitResult(flux[targets], err, chi, npix, blend, mcorr, vfrac, float(bg), name, n_bound)
+    err_check = (float(np.median(err[check_k] / np.sqrt(np.clip(var_check, 1e-300, None))))
+                 if len(check_k) else np.nan)
+    return FitResult(flux[targets], err, chi, npix, blend, mcorr, vfrac, float(bg), name, n_bound,
+                     cidx, err_check)

@@ -58,7 +58,7 @@ def stage_table(idx: pd.DataFrame, plan: pd.DataFrame, fetched: set, meas: pd.Da
     return t
 
 
-def channel_table(meas: pd.DataFrame, n_targets: int) -> pd.DataFrame:
+def channel_table(meas: pd.DataFrame, n_owned: int) -> pd.DataFrame:
     ch = nominal_channels()
     ch["n_meas"] = 0
     ch["n_sources"] = 0
@@ -69,7 +69,7 @@ def channel_table(meas: pd.DataFrame, n_targets: int) -> pd.DataFrame:
     nsrc = m.groupby("_ch").src_id.nunique()
     ch["n_meas"] = ch.channel.map(cnt).fillna(0).astype(int)
     ch["n_sources"] = ch.channel.map(nsrc).fillna(0).astype(int)
-    ch["frac_targets"] = ch.n_sources / max(n_targets, 1)
+    ch["frac_owned"] = ch.n_sources / max(n_owned, 1)
     return ch
 
 
@@ -85,6 +85,8 @@ def report(cfg, plot: bool = False) -> str:
     frames = [pd.read_parquet(f) for f in files]
     frames = [f for f in frames if "image_id" in f]
     meas = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    if len(meas) and "detector" not in meas and len(plan) and "detector" in plan:   # detector lives in the plan
+        meas = meas.merge(plan[["image_id", "detector"]].drop_duplicates("image_id"), on="image_id", how="left")
     lines = []
     if idx.empty or "image_id" not in idx:
         return "Exposure index is empty or from an older schema: run `sxforce index` again."
@@ -95,12 +97,12 @@ def report(cfg, plot: bool = False) -> str:
     if missing:
         lines.append(f"WARNING: no indexed images for detector(s) {missing}")
     if len(meas):
-        n_t = int(pd.read_parquet(work / "model.parquet", columns=["is_target"]).is_target.sum())
+        n_t = int(pd.read_parquet(work / "model.parquet", columns=["owned"]).owned.sum())
         ct = channel_table(meas, n_t)
         ct.to_csv(work / "coverage_by_channel.csv", index=False)
         empty = ct[ct.n_meas == 0]
         lines.append(f"Nominal channels with measurements: {int((ct.n_meas > 0).sum())}/102 "
-                     f"(measured sources per channel: median {ct.n_sources.median():.0f} of {n_t} targets)")
+                     f"(measured sources per channel: median {ct.n_sources.median():.0f} of {n_t} owned)")
         if len(empty):
             lines.append("Nominal channels with NO measurements: " + ", ".join(
                 f"{int(r.channel)}(band {int(r.band)}, {r.centre:.3f}um)" for r in empty.itertuples()))
@@ -114,8 +116,8 @@ def report(cfg, plot: bool = False) -> str:
             import matplotlib.pyplot as plt
             fig, ax = plt.subplots(1, 2, figsize=(13, 4))
             ax[0].bar(ct.centre, ct.n_sources, width=(ct.hi - ct.lo), color=[f"C{int(b) - 1}" for b in ct.band])
-            ax[0].set(xlabel="wavelength [um]", ylabel="targets measured", xscale="log",
-                      title="Targets measured per nominal channel (colour = band)")
+            ax[0].set(xlabel="wavelength [um]", ylabel="sources measured", xscale="log",
+                      title="Owned sources measured per nominal channel (colour = band)")
             ax[1].hist(per_src, bins=np.arange(0, 104, 2))
             ax[1].set(xlabel="nominal channels covered (of 102)", ylabel="sources")
             fig.tight_layout()

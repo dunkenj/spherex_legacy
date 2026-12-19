@@ -11,8 +11,11 @@ REQUIRED = [
     "src_id", "ra", "dec", "pmra", "pmdec", "parallax", "ref_epoch", "is_gaia",
     "c1_n", "c1_r", "c1_e1", "c1_e2", "c1_w",
     "c2_n", "c2_r", "c2_e1", "c2_e2", "c2_w",
-    "is_target",
+    "owned",
 ]
+# LS MASKBITS (DR8-DR10): BRIGHT, MEDIUM (bright stars), GALAXY (LSLGA/SGA large galaxy), CLUSTER
+MASKBITS_FLAG = (1 << 1) | (1 << 11) | (1 << 12) | (1 << 13)
+NORTH_DEC_MIN = 32.375   # LS north/south split: north = Dec >= 32.375 and Galactic b > 0
 FLUX_COLUMNS = ["flux_g", "flux_r", "flux_z", "flux_w1", "flux_w2", "flux_w3", "flux_w4"]  # nanomaggies
 # approximate effective wavelengths (micron) for the SED prior
 EFF_WAVE_UM = {"flux_g": 0.477, "flux_r": 0.623, "flux_z": 0.913,
