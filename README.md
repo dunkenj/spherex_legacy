@@ -87,6 +87,11 @@ Outputs (in `<workdir>`):
   (one value, or six) merges contiguous nominal channels into fewer bins (e.g. 4: 5+4+4+4 channels), so a
   coarse bin is exactly the union of its channels.
 - `images.parquet`: one row per image: `image_idx, image_id, obs_id, mjd, detector, version`.
+
+`collect` streams in bounded memory (products/collect.py): batches of `collect_batch_rows` measurements
+are shuffled into per-tile temporary files (removed afterwards; about the size of `meas/`), then each tile
+is finished in a process pool of `collect_workers` (0 = `workers`). Memory is about one batch, or one tile
+per worker (EN1: 0.7 GB + 1.0 GB per worker); lower either setting if memory is short.
 - `exposures.parquet`: one row per (image, tile) fit: image metadata, PSF correction, background (mean of
   the mesh over the ROI), solver, median chi2 (`img_bad`), sampled local/exact error ratio.
 - `run_summary.json` (`run`): per run: images, CPU s/image (PSF, phot), peak disk, bytes fetched, wall time.

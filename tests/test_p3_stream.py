@@ -46,6 +46,30 @@ def test_streaming_run_measures_and_deletes(tmp_path, gauss_psf):
     assert set(meas[ids[0]].src_id) == {"t1", "t2", "t3"}
     assert (cfg.work / "catalogue.parquet").exists()
 
+    # streaming collect: the catalogue does not depend on the batch size or the number of workers
+    import pyarrow.parquet as pq
+    from spherex_lofar.products.spectra import collect
+    ref = pq.read_table(cfg.work / "catalogue.parquet")
+    small = Config(**{**cfg.__dict__, "collect_batch_rows": 2, "workers": 1})
+    collect(small, suffix="_b2")
+    alt = pq.read_table(cfg.work / "catalogue_b2.parquet")
+    import pyarrow.compute as pc
+
+    def same(a, b):
+        a, b = a.combine_chunks(), b.combine_chunks()
+        while hasattr(a.type, "value_type"):              # list arrays: offsets equal, then compare values
+            if not np.array_equal(pc.list_value_length(a).to_numpy(zero_copy_only=False),
+                                  pc.list_value_length(b).to_numpy(zero_copy_only=False)):
+                return False
+            a, b = pc.list_flatten(a), pc.list_flatten(b)
+        a, b = a.to_numpy(zero_copy_only=False), b.to_numpy(zero_copy_only=False)
+        return np.array_equal(a, b, equal_nan=a.dtype.kind == "f")
+
+    diff = [c for c in ref.column_names if not same(alt.column(c), ref.column(c))]
+    assert not diff, diff
+    assert ref.num_rows == 3 and ref.column("n_meas").to_pylist() == [5, 5, 5]
+    assert not (cfg.work / ".collect_tmp_b2").exists()
+
     # the same result as the staged phot stage on a kept image
     stg = Config(**{**cfg.__dict__, "workdir": str(tmp_path / "staged"), "fetch_backend": "irsa_cutout"})
     stg.work.mkdir()

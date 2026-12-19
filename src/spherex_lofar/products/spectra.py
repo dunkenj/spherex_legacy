@@ -109,8 +109,17 @@ def flag_rows(df: pd.DataFrame, fits: pd.DataFrame, model: pd.DataFrame, cfg, ou
         ab = model.set_index("src_id").avoid_bits.reindex(df.src_id).fillna(0).to_numpy().astype(np.int64)
         put((ab & AVOID_STAR) != 0, FLAG_BRIGHTSTAR)
         put((ab & AVOID_EXTENDED) != 0, FLAG_EXTENDED)
-    if not outliers:
-        return f
+    return outlier_flags(df, f, cfg) if outliers else f
+
+
+def outlier_flags(df: pd.DataFrame, f: np.ndarray, cfg) -> np.ndarray:
+    """f with FLAG_OUTLIER added. df sorted by (src_id, wave_um), holding every row of its sources."""
+    f = np.asarray(f).copy()
+
+    def put(mask, bit):
+        nonlocal f
+        f |= np.where(mask, bit, 0).astype(np.int32)
+
     # spectral outliers, judged against the running median of rows passing the other quality cuts;
     # rows outside that reference set use the nearest reference row's median/scatter (same source)
     ref = (f & QUALITY_FLAGS) == 0
@@ -162,76 +171,9 @@ def bin_spectra(df: pd.DataFrame, bins: pd.DataFrame | None = None) -> pd.DataFr
 
 
 def collect(cfg, meas_dir: Path | None = None, suffix: str = "") -> dict:
-    """Products from the per-image files in meas_dir (default <work>/meas), named <product><suffix>.parquet."""
-    from . import catalogue as C
-    from .channels import assign_bin, make_bins
-    work = cfg.work
-    md = Path(meas_dir) if meas_dir is not None else work / "meas"
-    meas = _read_all(md, MEAS_COLUMNS)
-    if meas.empty:
-        raise FileNotFoundError(f"No measurement files in {md}; run `sxforce phot`")
-    fits = _read_all(md / "tile_fits", TILE_FIT_COLUMNS)
-    fits["img_bad"] = fits.med_chi2 > cfg.img_chi2_max
-    have = set(pq.read_schema(work / "model.parquet").names)
-    want = C.SOURCE_COLUMNS + ["owned", "avoid_bits"]
-    model = pd.read_parquet(work / "model.parquet", columns=[c for c in want if c in have])
-    # images: one row each; image_idx is the catalogue's reference
-    images = (fits.sort_values("image_id").drop_duplicates("image_id")[["image_id", "obs_id", "mjd", "detector", "version"]]
-              .reset_index(drop=True))
-    images.insert(0, "image_idx", np.arange(len(images), dtype=np.int32))
-    fits = fits.merge(images[["image_id", "image_idx"]], on="image_id", how="left")
-    key = pd.MultiIndex.from_arrays([meas.image_id, meas.tile])
-    fi = fits.set_index(["image_id", "tile"])
-    meas["detector"] = fi.detector.reindex(key).to_numpy(float)
-    meas["mjd"] = fi.mjd.reindex(key).to_numpy(float)
-    meas["image_idx"] = pd.Index(images.image_id).get_indexer(meas.image_id).astype(np.int32)
-    meas = meas.sort_values(["src_id", "wave_um"]).reset_index(drop=True)
-    cal_note = "selfcal off"
-    meas["cal"] = np.float32(1.0)
-    if cfg.selfcal:                                   # photometric self-calibration from the run's Gaia stars
-        from .selfcal import selfcal
-        pre = flag_rows(meas, fits, model, cfg, outliers=False)
-        fac, info = selfcal(meas, meas.detector.to_numpy(float), model, (pre & QUALITY_FLAGS) == 0, cfg)
-        meas["flux_ujy"] = (meas.flux_ujy / fac).astype(np.float32)
-        meas["err_ujy"] = (meas.err_ujy / fac).astype(np.float32)
-        meas["cal"] = (1.0 / fac).astype(np.float32)
-        if cfg.error_floor and info.get("status") == "ok":
-            meas["err_ujy"] = np.hypot(meas.err_ujy, info["floor"] * np.abs(meas.flux_ujy)).astype(np.float32)
-        (work / f"selfcal{suffix}.json").write_text(json.dumps(info, indent=1))
-        cal_note = (f"selfcal: {info.get('status')}, {info.get('n_stars', 0)} stars / {info.get('n_star_rows', 0)} rows; "
-                    + (f"zero-point rms {info['zp_rms']:.4f} over {info['n_images_zp']} images, error floor "
-                       f"{info['floor']:.4f}" if info.get("status") == "ok" else ""))
-    meas["flag_bits"] = flag_rows(meas, fits, model, cfg)
-    failed = (meas.flag_bits.to_numpy() & FLAG_FAILED) != 0
-    meas.loc[failed, ["flux_ujy", "err_ujy"]] = np.nan
-    meas["mask"] = (meas.flag_bits.to_numpy() & MASK_FLAGS) != 0
-    bins = make_bins(cfg.bins_per_detector)
-    meas["bin"] = assign_bin(meas.wave_um.to_numpy(float), meas.detector.to_numpy(float), bins).astype(np.int16)
-    fits.sort_values(["image_id", "tile"]).to_parquet(work / f"exposures{suffix}.parquet", index=False)
-    images.to_parquet(work / f"images{suffix}.parquet", index=False)
-    bins.to_parquet(work / f"bins{suffix}.parquet", index=False)
-    binned = bin_spectra(meas, bins)
-    sources = model[model.owned].reset_index(drop=True)
-    meta = {"product": "sxforce per-source catalogue", "pass": suffix.strip("_") or "final",
-            "release": cfg.spherex_release, "ls_release": cfg.ls_release, "info_frac_min": cfg.info_frac_min,
-            "bins_per_detector": cfg.bins_per_detector,
-            "mask": "True = do not use: FAILED, any of QUALITY_FLAGS, or LOW_INFO (info_frac < info_frac_min)",
-            "flags": {k: v for k, v in globals().items() if k.startswith("FLAG_")},
-            "quality_flags": QUALITY_FLAGS, "avoid_flags": AVOID_FLAGS, "mask_flags": MASK_FLAGS}
-    tab = C.build(meas, sources, binned, bins, source_flags(sources), meta)
-    C.write(tab, work / f"catalogue{suffix}.parquet")
-    n_meas = tab.column("n_meas").to_numpy()
-    n_good = tab.column("n_good").to_numpy()
-    nq = int(((meas.flag_bits.to_numpy() & QUALITY_FLAGS) > 0).sum())
-    return {
-        f"exposures{suffix}.parquet": f"{len(fits)} (image, tile) fits from {len(images)} images "
-                                      f"({int(fits.img_bad.sum())} flagged img_bad)",
-        f"catalogue{suffix}.parquet": f"{len(sources)} owned sources: {int((n_meas > 0).sum())} measured, "
-                                      f"{int((n_good > 0).sum())} with unmasked measurements; {len(meas)} measurements, "
-                                      f"{int((~meas['mask']).sum())} unmasked ({nq} with quality flags, "
-                                      f"{int(failed.sum())} failed); {len(bins)} bins, {len(binned)} filled",
-        "calibration": cal_note,
-    }
+    """Products from the per-image files in meas_dir (streaming; see products/collect.py)."""
+    from .collect import collect as _collect
+    return _collect(cfg, meas_dir, suffix)
 
 
 class Spectrum:

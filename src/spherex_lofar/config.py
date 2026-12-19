@@ -104,6 +104,8 @@ class Config:
     flag_corr_max: float = 0.95       # row flagged if max_corr exceeds this (near-degenerate neighbour)
     outlier_nsigma: float = 5.0       # row flagged if > this many sigma from its running spectral median
     outlier_window: int = 11          # running-median window (exposures, in wavelength order)
+    collect_batch_rows: int = 1_000_000   # collect reads measurement files in batches of about this many rows
+    collect_workers: int = 0          # processes for collect (0 = workers); each holds one batch or one tile
     bins_per_detector: int | list = 17   # binned spectra: 17 = the SPHEREx nominal channels; fewer merge
                                       # contiguous channels (one value, or one per detector)
     # collect: photometric self-calibration from the run's Gaia stars (products/selfcal.py)

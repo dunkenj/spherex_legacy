@@ -96,6 +96,8 @@ flag_valid_min: 0.8
 flag_corr_max: 0.95
 outlier_nsigma: 5.0             # flag rows this far from the source's running spectral median
 outlier_window: 11
+collect_batch_rows: 1000000     # collect: measurements read per batch (memory ~ one batch or one tile per worker)
+collect_workers: 0              # collect: processes (0 = workers)
 bins_per_detector: 17           # binned spectra: 17 = the SPHEREx nominal channels (102 bins); fewer merge contiguous
                                 # channels, e.g. 4 -> 24 bins; or one value per detector, e.g. [17, 17, 17, 17, 4, 4]
 # self-calibration from the run's Gaia stars (flat per detector, zero point per image, error floor)

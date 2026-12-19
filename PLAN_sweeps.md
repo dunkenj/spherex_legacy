@@ -267,8 +267,13 @@ photometry 0.43 ms per (source, exposure) row including margin sources and setup
 | Wall clock, 8 workers (one sweep per M1 Pro) | ~7 h, CPU-bound (download ~2.6 h at 5.5 MB/s) |
 | Outputs | ~2 GB binned + per-exposure rows depending on `info_frac_min` |
 
-`collect` reads all per-exposure rows into memory (3.5 GB peak for EN1's 6.8M rows); a full sweep
-(~4.6e8 rows) needs a streaming collect (per-source partitions or pyarrow dataset scans). Not done in P3.
+`collect` streams (products/collect.py): the calibration is fitted from the calibrator stars' rows only,
+the measurement files are read in batches (`collect_batch_rows`, default 1 M) and shuffled to per-tile
+temporary files, and each tile's sources are finished (outlier flags, mask, binned spectra) and appended
+to the catalogue in a process pool (`collect_workers`). EN1 pass 2 (6.8 M rows, 4 workers): 18 s and
+0.7 GB main + 1.0 GB per worker, against 41 s and 3.2 GB for the in-memory version, with an identical
+catalogue. Memory scales with the batch size and the largest tile (~0.8 M rows for a full sweep), not
+with the sweep; temporary disk is about the size of the meas files.
 
 ## 6. Phases and validation gates (all on the EN1 sweep subset)
 

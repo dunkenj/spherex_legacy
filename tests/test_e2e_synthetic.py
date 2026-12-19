@@ -135,7 +135,7 @@ def test_process_exposure_recovers_fluxes(tmp_path, gauss_psf):
     from spherex_lofar.products import catalogue as C
     from spherex_lofar.products.spectra import collect
     out = collect(cfg2)
-    assert set(out) == {"exposures.parquet", "catalogue.parquet", "calibration"}
+    assert set(out) == {"exposures.parquet", "catalogue.parquet", "calibration", "collect"}
     cat = pd.read_parquet(cfg.work / "catalogue.parquet")
     assert sorted(cat.src_id) == ["t1", "t2", "t3"] and (cat.n_meas == 1).all() and (cat.n_good == 1).all()
     assert all(len(cat[c].iloc[0]) == 1 for c in ("flux_ujy", "err_ujy", "mask", "image_idx", "bin"))
