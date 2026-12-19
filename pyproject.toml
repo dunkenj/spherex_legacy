@@ -21,6 +21,7 @@ dev = ["pytest", "ruff"]
 
 [project.scripts]
 sxforce = "spherex_legacy.cli:main"
+sxforce-ls-files = "spherex_legacy.catalog.ls_files:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

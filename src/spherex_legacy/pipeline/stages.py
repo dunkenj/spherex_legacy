@@ -20,11 +20,11 @@ from ..archive.cache import Cache, safe_name
 from ..archive.fetch import fetch_all
 from ..archive.index import ExposureIndex, build_index
 from ..archive.plan import plan_fetch, summarise
-from ..catalog import avoid
+from ..catalog import avoid, ls_files
 from ..catalog.epoch import propagate
 from ..catalog.gaia import fetch_gaia, gaia_from_ls
 from ..catalog.ls_io import build_model
-from ..footprint.tiling import SourceIndex, TileGrid
+from ..footprint.tiling import SourceIndex, TileGrid, roi_reach_deg
 from ..footprint.tiling import _xyz as _unit_xyz
 from ..imaging.exposure import BadExposureError, Exposure
 from ..models.render import PsfCorrection, render_template
@@ -45,11 +45,25 @@ def prepare(cfg):
     """
     work = cfg.work
     work.mkdir(parents=True, exist_ok=True)
-    model = build_model(
-        cfg.model_catalog, cfg.ls_release, cfg.owned_box, cfg.margin_catalogs, cfg.photsys
-    )
     grid = TileGrid(cfg.tile_nside, cfg.tile_ra_offset_deg)
-    model["tile"] = grid.tile_of(model.ra.values, model.dec.values)
+    if cfg.model_catalog:
+        model = build_model(
+            cfg.model_catalog, cfg.ls_release, cfg.owned_box, cfg.margin_catalogs, cfg.photsys
+        )
+        model["tile"] = grid.tile_of(model.ra.values, model.dec.values)
+    else:  # files found (and downloaded) for the targets by ls_files
+        sel = ls_files.config_selection(cfg)
+        files = ls_files.ensure_local(cfg)
+        model = build_model(
+            [p for p, _ in files],
+            cfg.ls_release,
+            cfg.owned_box,
+            cfg.margin_catalogs,
+            cfg.photsys,
+            file_regions=dict(files),
+        )
+        model["tile"] = grid.tile_of(model.ra.values, model.dec.values)
+        model["owned"] = ls_files.owned_mask(cfg, model, sel)
     own = model[model.owned]
     if own.empty:
         raise SystemExit("No owned sources: check model_catalog / owned_box / photsys")
@@ -60,7 +74,7 @@ def prepare(cfg):
         {"tile": ids, "ra": cra, "dec": cdec, "radius_deg": rad, "n_owned": counts}
     )
     # keep margin sources that can fall in an owned tile's ROI (bounding box + margin + stamps)
-    pad = 1.5 * rad.max() + cfg.margin_arcsec / 3600 + 2.0 / 60
+    pad = roi_reach_deg(rad.max(), cfg.margin_arcsec)
     d, _ = SourceIndex(cra, cdec).tree.query(_unit_xyz(model.ra.values, model.dec.values))
     near = 2 * np.rad2deg(np.arcsin(np.clip(d / 2, 0, 1))) <= pad
     n_far = int((~near & ~model.owned).sum())

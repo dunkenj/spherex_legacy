@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import sys
 
 # One BLAS thread per process: stages run several worker processes, and multi-threaded OpenBLAS in
 # each of them oversubscribes the cores (lsq_linear's vector norms became ~500x slower). Must be
@@ -19,9 +20,21 @@ STEPS = ["prepare", "index", "plan", "fetch", "psf", "phot", "collect"]
 
 def main(argv=None):
     """Entry point of the ``sxforce`` command-line tool."""
-    ap = argparse.ArgumentParser(prog="sxforce", description=__doc__)
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv[:1] == ["ls-files"]:  # own options: see `sxforce ls-files -h`
+        from .catalog.ls_files import main as ls_files_main
+
+        ls_files_main(argv[1:], prog="sxforce ls-files")
+        return
+    ap = argparse.ArgumentParser(
+        prog="sxforce",
+        description=__doc__,
+        epilog="sxforce ls-files -h: find/download the Legacy Surveys files covering targets",
+    )
     ap.add_argument(
-        "command", choices=STEPS + ["run", "prior2", "wings", "collections", "coverage", "run-all"]
+        "command",
+        choices=STEPS
+        + ["run", "prior2", "wings", "collections", "coverage", "run-all", "ls-files"],
     )
     ap.add_argument("-c", "--config", default="config/example.yaml")
     ap.add_argument("--show-columns", action="store_true", help="index: print raw archive columns")

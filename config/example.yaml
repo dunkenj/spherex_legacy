@@ -1,16 +1,30 @@
 # spherex_legacy example configuration (all paths relative to cwd unless absolute)
 workdir: work
 
-# --- input catalogue (sweep-only) -------------------------------------------
+# --- input catalogue --------------------------------------------------------
 # Every LS source in model_catalog inside owned_box is measured ("owned"); the rest of
 # model_catalog and any margin_catalogs (neighbouring sweeps) are modelled only, so sources near
 # the edge are deblended against their true neighbours. No external target list: associate other
 # catalogues (radio, X-ray, ...) downstream by src_id (<brickname>_<objid>) or position.
 model_catalog: ["data/ls_dr8/sweep-240p050-250p055.fits"]   # one sweep (or a subset file)
-ls_release: dr8                                # dr8 | dr9 | dr10
+ls_release: dr8                                # dr8 | dr9 | dr10 | dr11
 owned_box: null                                # [ra_min, ra_max, dec_min, dec_max]; null = the whole sweep
 margin_catalogs: []                            # neighbouring sweep files, for sources near the sweep edges
 photsys: none                                  # none | north | south (DR8/DR9: keep one photometric system)
+
+# --- OR: find (and download) the LS files for a set of targets (`sxforce ls-files`) ---
+# Used when model_catalog is empty. Every LS source in the fit tiles the targets touch is measured
+# (ls_owned: targets = only sources within each target's radius).
+ls_targets: null              # table of targets: ra, dec [deg] (+ optional radius_arcsec); CSV/FITS/Parquet
+ls_cone: null                 # or [ra, dec, radius_deg]; with neither, owned_box is the target area
+ls_target_radius_arcsec: 0.0  # radius of targets without a radius column
+ls_owned: tiles               # tiles | targets
+ls_files: auto                # bricks | sweeps | auto (fewer bytes)
+ls_region: auto               # north | south | auto (by position; DR10 is south only)
+ls_root: https://portal.nersc.gov/cfs/cosmo/data/legacysurvey   # or a local copy of the tree
+ls_download_dir: null         # null = <workdir>/legacysurvey (same layout as ls_root)
+ls_download: false            # true: `prepare` downloads missing files itself
+ls_sweep_version: null        # null = 8.0 / 9.0 / 10.1 / 11.0
 
 # --- SPHEREx archive --------------------------------------------------------
 spherex_release: dr1          # namespace for the local cache

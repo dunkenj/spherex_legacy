@@ -1,6 +1,6 @@
 # spherex_legacy
 
-Forced photometry of every Legacy Surveys source in a sweep (or a sub-area of one; DR8/DR9/DR10) on
+Forced photometry of every Legacy Surveys source in a sweep (or a sub-area of one; DR8-DR11) on
 SPHEREx spectral images (DR1), built around a sparse linear PSF-fitting solver. No external target list:
 associate other catalogues downstream by `src_id` (`<brickname>_<objid>`) or position.
 
@@ -11,6 +11,7 @@ and validation history: `PLAN.md` and `PLAN_sweeps.md`.
 ```bash
 pip install -e ".[dev]"                        # optional: conda install -c conda-forge scikit-sparse (CHOLMOD)
 sxforce collections -c config/example.yaml     # find the DR1 collection name, put it in the config
+sxforce ls-files -c my.yaml --download         # optional: LS bricks/sweeps covering ls_targets / ls_cone / owned_box
 sxforce prepare -c my.yaml                     # sweep -> owned/margin model catalogue, tiles
 sxforce index   -c my.yaml                     # archive queries (cached)
 sxforce plan    -c my.yaml                     # request count + estimated download size
@@ -26,6 +27,13 @@ sxforce coverage -c my.yaml --plot           # are all 6 detectors / 102 channel
 sxforce collect -c my.yaml                     # catalogue / bins / images / exposures .parquet (re-run to change thresholds or bins)
 pytest                                          # synthetic tests (no network needed)
 ```
+
+Input from targets instead of files: leave `model_catalog` empty and set `ls_targets` (a table of
+RA/Dec), `ls_cone` or `owned_box`. `sxforce ls-files` (or `prepare` with `ls_download: true`) finds
+the DR8-DR11 Tractor bricks or sweeps that cover the fit tiles the targets touch, downloads them from
+the NERSC portal (checked against the published SHA-256) and records them in `<workdir>/ls_files.json`.
+It also runs without a configuration, e.g.
+`sxforce-ls-files --release dr10 --targets t.csv --radius 30 --list` (add `--download --dest DIR`).
 
 Development: `pip install -e ".[dev]"` adds pytest and ruff. The code follows PEP 8 with a 99-character
 line limit and PEP 257 docstrings for public modules, classes and functions, checked by

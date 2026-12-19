@@ -61,6 +61,15 @@ class TileGrid:
         return np.rad2deg(np.arccos(cosang)).max(axis=1)
 
 
+def roi_reach_deg(tile_radius_deg, margin_arcsec: float):
+    """Distance from a tile centre within which sources can matter to its fit (deg).
+
+    The fit region is the tile's pixel bounding box (up to ~1.5 x its circumradius from the
+    centre) plus the margin, and a source just outside still spreads its template (2') into it.
+    """
+    return 1.5 * np.asarray(tile_radius_deg) + margin_arcsec / 3600 + 2.0 / 60
+
+
 class SourceIndex:
     """KD-tree over a catalogue for cone queries."""
 

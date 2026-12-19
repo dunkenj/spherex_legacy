@@ -54,4 +54,4 @@ EFF_WAVE_UM = {
 NMGY_TO_UJY = 3.631  # 1 nanomaggy = 3.631 microJy
 
 # Gaia reference epoch used by each Legacy Surveys release (verify per release docs)
-LS_REF_EPOCH = {"dr8": 2015.5, "dr9": 2016.0, "dr10": 2016.0}
+LS_REF_EPOCH = {"dr8": 2015.5, "dr9": 2016.0, "dr10": 2016.0, "dr11": 2016.0}
